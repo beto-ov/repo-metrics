@@ -23,6 +23,25 @@ export function startOfWeek(date: Date): Date {
   return addDays(date, -date.getDay())
 }
 
+export function startOfMonth(date: Date): Date {
+  return new Date(date.getFullYear(), date.getMonth(), 1)
+}
+
+export function addMonths(date: Date, amount: number): Date {
+  return new Date(date.getFullYear(), date.getMonth() + amount, 1)
+}
+
+export function toMonthKey(date: Date): string {
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  return `${year}-${month}`
+}
+
+export function endOfMonth(monthKey: string): string {
+  const [year, month] = monthKey.split('-').map(Number)
+  return toISODate(new Date(year, month, 0))
+}
+
 export function daysBetween(from: Date, to: Date): number {
   return Math.max(0, Math.round((to.getTime() - from.getTime()) / DAY_MS))
 }

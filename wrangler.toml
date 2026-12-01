@@ -1,0 +1,25 @@
+name = "engineering-pulse"
+account_id = "12f9ed5042ad1708f481b3e36c36c5cb"
+main = "sites/worker.js"
+compatibility_date = "2026-09-01"
+
+# Keeps https://engineering-pulse.<subdomain>.workers.dev alive next to the
+# custom domain, so a deploy can be checked without touching the public host.
+workers_dev = true
+
+# Serve the root-hosted build produced by scripts/build-sites.sh.
+# run_worker_first keeps sites/worker.js in front of every request so it can
+# apply the security headers and the per-path Cache-Control policy.
+[assets]
+directory = "./dist/client"
+binding = "ASSETS"
+run_worker_first = true
+# sites/worker.js maps "/" to "/index.html" itself. The default
+# "auto-trailing-slash" would redirect "/index.html" back to "/" and loop.
+html_handling = "none"
+
+# Binds the Worker to the public hostname and manages its DNS record in the
+# onevisa.ai Cloudflare zone.
+[[routes]]
+pattern = "engineering.onevisa.ai"
+custom_domain = true

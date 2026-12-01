@@ -30,3 +30,10 @@ export function formatDateTime(value: string): string {
 export function formatWeekLabel(value: string): string {
   return formatDate(value, { month: 'short', day: 'numeric' })
 }
+
+export function formatMonthLabel(value: string, full = false): string {
+  return parseISODate(`${value}-01`).toLocaleDateString(
+    'en',
+    full ? { month: 'long', year: 'numeric' } : { month: 'short', year: '2-digit' },
+  )
+}

@@ -62,7 +62,39 @@ git diff --check
 
 Do not publish when a test, type check, lint check, or build fails.
 
-## 4. Build and publish production
+## 4. Build and publish production (Cloudflare Workers)
+
+This is the Codex-independent path. The dashboard runs as a Cloudflare Worker
+with static assets. `wrangler.toml` holds the configuration and `sites/worker.js`
+stays the request handler.
+
+```bash
+bash scripts/deploy-cloudflare.sh --dry-run   # build and validate only
+bash scripts/deploy-cloudflare.sh             # build, deploy, restore Pages base
+```
+
+Requirements:
+
+- Authenticate against the Cloudflare account that **owns the `onevisa.ai` zone**.
+  Run `npx wrangler login`, or export `CLOUDFLARE_API_TOKEN` and
+  `CLOUDFLARE_ACCOUNT_ID`. Confirm with `npx wrangler whoami`.
+- A token needs Workers Scripts:Edit on the account, plus Workers Routes:Edit and
+  DNS:Edit on the `onevisa.ai` zone.
+- When the logged-in account cannot see the zone, the deploy uploads the Worker
+  but reports `Can't infer zone from route [code: 10082]` and leaves the public
+  DNS record untouched.
+
+Every deploy also publishes `https://engineering-pulse.<subdomain>.workers.dev`.
+Check that URL before you trust the public hostname.
+
+To roll back to the previous Worker version:
+
+```bash
+npx wrangler deployments list
+npx wrangler rollback [VERSION_ID]
+```
+
+## 4b. Legacy path: OpenAI Sites
 
 Build the root-hosted Cloudflare/Sites package:
 

@@ -19,3 +19,7 @@ export const COMMITS_COLOR = '#3b82f6'
 export const ADDITIONS_COLOR = '#22c55e'
 export const DELETIONS_COLOR = '#ef4444'
 export const NET_COLOR = '#f59e0b'
+
+export function personColorMap(people: { id: string }[]): Map<string, string> {
+  return new Map(people.map((person, index) => [person.id, STATIC_COLORS[index % STATIC_COLORS.length]]))
+}

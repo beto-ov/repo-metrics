@@ -4,7 +4,13 @@ import type { Person } from '../../types/metrics'
 import { formatCompact } from '../../utils/formatters'
 import { MultiSelect } from './MultiSelect'
 
-export function PersonSelector({ people }: { people: Person[] }) {
+interface Props {
+  people: Person[]
+  selected?: string[]
+  onChange?: (values: string[]) => void
+}
+
+export function PersonSelector({ people, selected, onChange }: Props) {
   const { selectedPeople, setSelectedPeople } = useFilters()
   const options = useMemo(
     () => people.map(person => ({
@@ -20,8 +26,8 @@ export function PersonSelector({ people }: { people: Person[] }) {
       label="People"
       allLabel="Everyone"
       options={options}
-      selected={selectedPeople}
-      onChange={setSelectedPeople}
+      selected={selected ?? selectedPeople}
+      onChange={onChange ?? setSelectedPeople}
     />
   )
 }

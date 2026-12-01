@@ -4,10 +4,12 @@ const SECURITY_HEADERS = {
   'X-Frame-Options': 'DENY',
 }
 
+const METRICS_JSON_PATHS = new Set(['/metrics.json', '/metrics-summary.json', '/commit-log.json'])
+
 function withHeaders(response, pathname) {
   const headers = new Headers(response.headers)
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) headers.set(name, value)
-  if (pathname === '/metrics.json') headers.set('Cache-Control', 'no-store')
+  if (METRICS_JSON_PATHS.has(pathname)) headers.set('Cache-Control', 'no-cache')
   else if (pathname.startsWith('/assets/')) headers.set('Cache-Control', 'public, max-age=31536000, immutable')
   else headers.set('Cache-Control', 'no-cache')
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers })

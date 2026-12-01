@@ -1,14 +1,14 @@
 import { useMemo, useState } from 'react'
 import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import type { ActivityRow, DateRange, MetricsData } from '../../types/metrics'
+import { STATIC_COLORS } from '../../utils/colors'
+import { formatContributions } from '../../utils/contributions'
 import { addDays, parseISODate, startOfWeek, toISODate } from '../../utils/dateUtils'
 import { formatCompact, formatNumber, formatWeekLabel } from '../../utils/formatters'
-import { STATIC_COLORS } from '../../utils/colors'
 import { ChartContainer } from '../shared/ChartContainer'
 
 type Dimension = 'person' | 'repo'
-type Metric = 'commits' | 'changed_lines'
-type Mode = 'weekly' | 'cumulative'
+type Metric = 'contributions' | 'commits' | 'prs' | 'changed_lines'
 
 interface Series {
   id: string
@@ -23,7 +23,9 @@ interface Point {
 }
 
 const METRICS: { key: Metric; label: string; noun: string }[] = [
+  { key: 'contributions', label: 'Contributions', noun: 'contribution points' },
   { key: 'commits', label: 'Commits', noun: 'commits' },
+  { key: 'prs', label: 'PRs', noun: 'merged PRs' },
   { key: 'changed_lines', label: 'Lines', noun: 'changed lines' },
 ]
 
@@ -35,7 +37,6 @@ function buildComparison(
   data: MetricsData,
   dimension: Dimension,
   metric: Metric,
-  mode: Mode,
   range: DateRange,
 ): { points: Point[]; series: Series[]; activeCount: number } {
   const totals = new Map<string, number>()
@@ -76,9 +77,9 @@ function buildComparison(
     const point: Point = { period }
     for (const item of series) {
       const weeklyValue = values.get(`${period}\u0000${item.id}`) ?? 0
-      const nextValue = mode === 'cumulative' ? (running.get(item.id) ?? 0) + weeklyValue : weeklyValue
+      const nextValue = (running.get(item.id) ?? 0) + weeklyValue
       running.set(item.id, nextValue)
-      point[item.id] = nextValue
+      point[item.id] = metric === 'contributions' ? Math.round(nextValue) : nextValue
     }
     points.push(point)
   }
@@ -88,11 +89,10 @@ function buildComparison(
 
 export function ComparisonChart({ rows, data, dateRange }: { rows: ActivityRow[]; data: MetricsData; dateRange: DateRange }) {
   const [dimension, setDimension] = useState<Dimension>('person')
-  const [metric, setMetric] = useState<Metric>('commits')
-  const [mode, setMode] = useState<Mode>('cumulative')
+  const [metric, setMetric] = useState<Metric>('contributions')
   const comparison = useMemo(
-    () => buildComparison(rows, data, dimension, metric, mode, dateRange),
-    [rows, data, dimension, metric, mode, dateRange],
+    () => buildComparison(rows, data, dimension, metric, dateRange),
+    [rows, data, dimension, metric, dateRange],
   )
   const names = useMemo(() => new Map(comparison.series.map(item => [item.id, item.name])), [comparison.series])
   const selectedMetric = METRICS.find(item => item.key === metric) ?? METRICS[0]
@@ -109,32 +109,28 @@ export function ComparisonChart({ rows, data, dateRange }: { rows: ActivityRow[]
           <button type="button" key={item.key} className={metric === item.key ? 'active' : ''} onClick={() => setMetric(item.key)}>{item.label}</button>
         ))}
       </div>
-      <div className="metric-switcher" aria-label="Comparison calculation">
-        <button type="button" className={mode === 'weekly' ? 'active' : ''} onClick={() => setMode('weekly')}>Weekly</button>
-        <button type="button" className={mode === 'cumulative' ? 'active' : ''} onClick={() => setMode('cumulative')}>Accumulated</button>
-      </div>
     </div>
   )
 
   return (
     <ChartContainer
-      eyebrow="COMPARISON"
-      title={`${mode === 'cumulative' ? 'Accumulated' : 'Weekly'} output by ${dimension === 'person' ? 'person' : 'repository'}`}
-      description={`Compare ${selectedMetric.noun} inside the exact team, repository, and time filters above.`}
+      eyebrow="TRAJECTORY"
+      title={`Accumulated ${selectedMetric.noun} by ${dimension === 'person' ? 'person' : 'repository'}`}
+      description={`Cumulative delivery curves across the selected window. Use Activity & Impact above for per-period bars.`}
       action={controls}
       isEmpty={comparison.series.length === 0}
       className="comparison-panel"
     >
       <div className="comparison-legend" aria-label={`Active ${subject}`}>
         {comparison.series.map(item => (
-          <span key={item.id} title={`${item.name}: ${formatNumber(item.total)} ${selectedMetric.noun}`}>
+          <span key={item.id} title={`${item.name}: ${formatNumber(Math.round(item.total))} ${selectedMetric.noun}`}>
             <i style={{ background: item.color }} />
             <b>{item.name}</b>
-            <small>{formatCompact(item.total)}</small>
+            <small>{metric === 'contributions' ? formatContributions(item.total) : formatCompact(item.total)}</small>
           </span>
         ))}
       </div>
-      <ResponsiveContainer width="100%" height={390}>
+      <ResponsiveContainer width="100%" height={360}>
         <LineChart data={comparison.points} margin={{ top: 16, right: 14, left: -12, bottom: 0 }}>
           <CartesianGrid vertical={false} stroke="var(--chart-grid)" />
           <XAxis dataKey="period" tickFormatter={formatWeekLabel} tick={{ fontSize: 10, fill: 'var(--text-muted)' }} axisLine={false} tickLine={false} minTickGap={30} />
@@ -142,7 +138,7 @@ export function ComparisonChart({ rows, data, dateRange }: { rows: ActivityRow[]
           <Tooltip
             contentStyle={tooltipStyle}
             labelFormatter={value => `Week of ${formatWeekLabel(String(value))}`}
-            formatter={(value, name) => [formatNumber(Number(value ?? 0)), names.get(String(name)) ?? String(name)]}
+            formatter={(value, name) => [formatNumber(Math.round(Number(value ?? 0))), names.get(String(name)) ?? String(name)]}
           />
           {comparison.series.map((item, index) => (
             <Line
@@ -155,6 +151,7 @@ export function ComparisonChart({ rows, data, dateRange }: { rows: ActivityRow[]
               strokeOpacity={index < 3 ? 1 : 0.78}
               dot={false}
               activeDot={{ r: 3.5 }}
+              isAnimationActive={false}
             />
           ))}
         </LineChart>

@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FocusEvent, type MouseEvent } from 'react'
 import { createPortal } from 'react-dom'
-import type { ActivityRow, CommitRecord, DailyMetrics, DateRange, MetricsData } from '../../types/metrics'
+import type { ActivityRow, DailyMetrics, DateRange, ImpactMode, MetricsData, PeriodSelection } from '../../types/metrics'
+import { CONTRIBUTION_FORMULA, formatContributions } from '../../utils/contributions'
 import { addDays, daysBetween, startOfWeek, toISODate } from '../../utils/dateUtils'
 import { formatCompact, formatDate, formatNumber } from '../../utils/formatters'
-import { DayDetailModal } from './DayDetailModal'
+import { getChurnAnomaly } from '../../utils/impact'
+import { PeriodDetailModal } from './PeriodDetailModal'
 
-type Metric = 'commits' | 'changed_lines' | 'binary'
+type Metric = 'contributions' | 'commits' | 'changed_lines' | 'binary'
 
 const METRICS: { key: Metric; label: string; noun: string }[] = [
+  { key: 'contributions', label: 'Contributions', noun: 'contribution points' },
   { key: 'commits', label: 'Commits', noun: 'commits' },
   { key: 'changed_lines', label: 'Lines changed', noun: 'changed lines' },
   { key: 'binary', label: 'Active / idle', noun: 'active days' },
@@ -55,25 +58,57 @@ function getMetricValue(values: DailyMetrics | undefined, metric: Metric): numbe
   return values?.[metric] ?? 0
 }
 
+function formatMetricValue(value: number, metric: Metric): string {
+  return metric === 'contributions' ? formatContributions(value) : formatNumber(value)
+}
+
+// Two clicks bound a period, the way a flight search takes an outbound and a
+// return date. Order does not matter: the earlier click becomes the start.
+function orderPeriod(first: string, second: string): PeriodSelection {
+  return first <= second ? { from: first, to: second } : { from: second, to: first }
+}
+
 export function ContributionHeatmap({
   daily,
   activity,
-  commits,
   data,
   dateRange,
+  impactMode,
+  onOpenPeriod,
 }: {
   daily: DailyMetrics[]
   activity: ActivityRow[]
-  commits: CommitRecord[]
   data: MetricsData
   dateRange: DateRange
+  impactMode: ImpactMode
+  onOpenPeriod?: (period: PeriodSelection) => void
 }) {
-  const [metric, setMetric] = useState<Metric>('commits')
+  const [metric, setMetric] = useState<Metric>('contributions')
   const [hoveredDay, setHoveredDay] = useState<HoveredDay | null>(null)
-  const [selectedDay, setSelectedDay] = useState<string | null>(null)
+  const [anchor, setAnchor] = useState<string | null>(null)
+  const [cursor, setCursor] = useState<string | null>(null)
+  const [period, setPeriod] = useState<PeriodSelection | null>(null)
   const scrollArea = useRef<HTMLDivElement>(null)
   const selectedMetric = METRICS.find(item => item.key === metric) ?? METRICS[0]
-  const closeDayDetails = useCallback(() => setSelectedDay(null), [])
+  const closePeriod = useCallback(() => setPeriod(null), [])
+  const cancelSelection = useCallback(() => {
+    setAnchor(null)
+    setCursor(null)
+  }, [])
+
+  useEffect(() => {
+    if (!anchor) return
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        cancelSelection()
+      }
+    }
+    document.addEventListener('keydown', handleKeyDown)
+    return () => document.removeEventListener('keydown', handleKeyDown)
+  }, [anchor, cancelSelection])
+
+  const preview = useMemo(() => (anchor ? orderPeriod(anchor, cursor ?? anchor) : null), [anchor, cursor])
 
   const rowsByDate = useMemo(() => {
     const grouped = new Map<string, ActivityRow[]>()
@@ -141,15 +176,34 @@ export function ContributionHeatmap({
   const activeDayPercentage = selectedDayCount > 0 ? Math.round((total / selectedDayCount) * 100) : 0
   const headlineValue = metric === 'binary'
     ? `${formatNumber(total)}/${formatNumber(selectedDayCount)} (${activeDayPercentage}%)`
-    : formatCompact(total)
+    : metric === 'contributions' ? formatContributions(total) : formatCompact(total)
 
   useEffect(() => {
     const element = scrollArea.current
     if (element && element.scrollWidth > element.clientWidth) element.scrollLeft = element.scrollWidth
   }, [weeks.length])
 
+  const previewDays = preview ? daysBetween(new Date(`${preview.from}T00:00:00`), new Date(`${preview.to}T00:00:00`)) + 1 : 0
+
+  function selectDay(date: string) {
+    setHoveredDay(null)
+    if (!anchor) {
+      setAnchor(date)
+      setCursor(date)
+      return
+    }
+    const selected = orderPeriod(anchor, date)
+    if (onOpenPeriod) {
+      onOpenPeriod(selected)
+    } else {
+      setPeriod(selected)
+    }
+    cancelSelection()
+  }
+
   function showDay(event: MouseEvent<HTMLButtonElement> | FocusEvent<HTMLButtonElement>, cell: Cell) {
     if (!cell.inRange) return
+    if (anchor) setCursor(cell.date)
     const rect = event.currentTarget.getBoundingClientRect()
     const halfWidth = Math.min(170, Math.max(120, (window.innerWidth - 24) / 2))
     const left = Math.max(halfWidth + 12, Math.min(window.innerWidth - halfWidth - 12, rect.left + rect.width / 2))
@@ -164,12 +218,12 @@ export function ContributionHeatmap({
   }
 
   return (
-    <section className="heatmap-panel" aria-label={metric === 'binary' ? `${formatNumber(total)} of ${formatNumber(selectedDayCount)} active days, ${activeDayPercentage} percent, in the selected period` : `${formatNumber(total)} ${selectedMetric.noun} in the selected period`}>
+    <section className="heatmap-panel" aria-label={metric === 'binary' ? `${formatNumber(total)} of ${formatNumber(selectedDayCount)} active days, ${activeDayPercentage} percent, in the selected period` : `${formatMetricValue(total, metric)} ${selectedMetric.noun} in the selected period`}>
       <div className="heatmap-heading">
         <div>
           <p className="eyebrow">CONTRIBUTION ACTIVITY</p>
           <h2><span>{headlineValue}</span> {selectedMetric.noun} across the selected scope</h2>
-          <p>Daily engineering activity, unified across repository transfers and contributor aliases.</p>
+          <p>{metric === 'contributions' ? `Contribution points score every commit as ${CONTRIBUTION_FORMULA}.` : 'Daily engineering activity, unified across repository transfers and contributor aliases.'}</p>
         </div>
         <div className="metric-switcher" aria-label="Heatmap metric">
           {METRICS.map(item => (
@@ -180,8 +234,31 @@ export function ContributionHeatmap({
         </div>
       </div>
 
+      <div className={`period-picker-bar ${anchor ? 'selecting' : ''}`} role="status">
+        {anchor && preview ? (
+          <>
+            <span className="period-picker-step">
+              <b>Start</b>
+              <strong>{formatDate(preview.from, { month: 'short', day: 'numeric', year: 'numeric' })}</strong>
+            </span>
+            <i aria-hidden="true">→</i>
+            <span className="period-picker-step pending">
+              <b>End</b>
+              <strong>{cursor && cursor !== anchor ? formatDate(preview.to, { month: 'short', day: 'numeric', year: 'numeric' }) : 'Pick the closing day'}</strong>
+            </span>
+            <span className="period-picker-count">{formatNumber(previewDays)} {previewDays === 1 ? 'day' : 'days'}</span>
+            <button type="button" className="period-picker-cancel" onClick={cancelSelection}>Cancel (Esc)</button>
+          </>
+        ) : (
+          <span className="period-picker-idle">
+            <b>Select a period</b>
+            Click a start day, then a closing day, to open the full breakdown. Click the same day twice for a single day.
+          </span>
+        )}
+      </div>
+
       <div ref={scrollArea} className="heatmap-scroll">
-        <div className="heatmap-chart" style={{ '--heatmap-weeks': weeks.length } as CSSProperties}>
+        <div className={`heatmap-chart ${anchor ? 'selecting' : ''}`} style={{ '--heatmap-weeks': weeks.length } as CSSProperties}>
           <div className="heatmap-month-spacer" />
           <div className="heatmap-months">
             {monthLabels.map((month, index) => <span key={`${month}-${index}`}>{month}</span>)}
@@ -200,26 +277,27 @@ export function ContributionHeatmap({
               <div className="heatmap-week" key={weekIndex}>
                 {week.map(cell => {
                   const value = getMetricValue(cell.values, metric)
+                  const anomaly = getChurnAnomaly(cell.values?.impact)
                   const level = cell.inRange ? getLevel(value, thresholds) : -1
                   const binaryClass = metric === 'binary' && cell.inRange
                     ? (value > 0 ? 'binary-active' : 'binary-idle')
                     : ''
+                  const inPreview = preview ? cell.date >= preview.from && cell.date <= preview.to : false
+                  const isAnchor = anchor === cell.date
                   const cellSummary = metric === 'binary'
                     ? (value > 0 ? 'Contribution recorded' : 'No contribution')
-                    : `${formatNumber(value)} ${selectedMetric.noun}`
+                    : `${formatMetricValue(value, metric)} ${selectedMetric.noun}`
                   return (
                     <button
                       type="button"
                       key={cell.date}
-                      className={`heatmap-cell level-${level} ${binaryClass}`}
-                      title={`${formatDate(cell.date)} · ${cellSummary}`}
-                      aria-label={`${formatDate(cell.date)}: ${cellSummary}. Focus for the daily breakdown.`}
+                      className={`heatmap-cell level-${level} ${binaryClass} ${anomaly.isAnomaly ? 'churn-anomaly' : ''} ${inPreview ? 'in-preview' : ''} ${isAnchor ? 'range-anchor' : ''}`}
+                      title={`${formatDate(cell.date)} · ${cellSummary}${anomaly.isAnomaly ? ' · Repository churn anomaly' : ''}`}
+                      aria-label={`${formatDate(cell.date)}: ${cellSummary}${anomaly.isAnomaly ? `. Repository churn anomaly: ${formatCompact(anomaly.engineering)} engineering impact, ${formatCompact(anomaly.raw)} raw churn` : ''}. ${anchor ? 'Select this day to close the period.' : 'Select this day to start a period.'}`}
                       aria-describedby={hoveredDay?.date === cell.date ? 'heatmap-day-tooltip' : undefined}
+                      aria-pressed={isAnchor}
                       disabled={!cell.inRange}
-                      onClick={() => {
-                        setHoveredDay(null)
-                        setSelectedDay(cell.date)
-                      }}
+                      onClick={() => selectDay(cell.date)}
                       onMouseEnter={event => showDay(event, cell)}
                       onMouseLeave={() => setHoveredDay(null)}
                       onFocus={event => showDay(event, cell)}
@@ -234,7 +312,7 @@ export function ContributionHeatmap({
       </div>
 
       <div className="heatmap-footer">
-        <span>{weeks.length} weeks displayed · the complete selected history · click a day for details</span>
+        <span>{weeks.length} weeks displayed · the complete selected history · pick two days to open a period</span>
         {metric === 'binary' ? (
           <div className="heatmap-legend binary-legend" aria-label="Contribution status legend">
             <i className="heatmap-cell binary-idle" /><span>No contribution</span>
@@ -268,16 +346,22 @@ export function ContributionHeatmap({
           ) : (
             <>
               <div className="heatmap-tooltip-stats">
+                <span><strong>{formatContributions(hoveredDay.values?.contributions ?? 0)}</strong><small>contribution pts</small></span>
                 <span><strong>{formatNumber(hoveredDay.values?.commits ?? 0)}</strong><small>commits</small></span>
                 <span><strong>{formatNumber(hoveredDay.values?.files_changed ?? 0)}</strong><small>files touched</small></span>
                 <span><strong>{formatCompact(hoveredDay.values?.changed_lines ?? 0)}</strong><small>lines changed</small></span>
-                <span><strong>{formatNumber(hoveredDay.values?.merge_commits ?? 0)}</strong><small>merges</small></span>
               </div>
               <div className="heatmap-tooltip-impact">
                 <span className="added-number">+{formatCompact(hoveredDay.values?.lines_added ?? 0)} added</span>
                 <span className="updated-number">~{formatCompact(hoveredDay.values?.updated_lines ?? 0)} updated</span>
                 <span className="deleted-number">−{formatCompact(hoveredDay.values?.lines_deleted ?? 0)} deleted</span>
               </div>
+              {(() => {
+                const anomaly = getChurnAnomaly(hoveredDay.values?.impact)
+                return anomaly.isAnomaly
+                  ? <p className="heatmap-anomaly-copy"><strong>Repository churn anomaly.</strong> {formatCompact(anomaly.engineering)} engineering impact vs {formatCompact(anomaly.raw)} raw churn.</p>
+                  : null
+              })()}
               <div className="heatmap-tooltip-breakdown">
                 <div>
                   <span>Top contributors</span>
@@ -299,13 +383,12 @@ export function ContributionHeatmap({
         document.body,
       )}
 
-      {selectedDay && (
-        <DayDetailModal
-          date={selectedDay}
-          activity={activity}
-          commits={commits}
+      {period && (
+        <PeriodDetailModal
+          period={period}
           data={data}
-          onClose={closeDayDetails}
+          impactMode={impactMode}
+          onClose={closePeriod}
         />
       )}
     </section>

@@ -1,10 +1,16 @@
 __pycache__/
 *.pyc
+.DS_Store
+.wrangler/
 site/metrics.json
+site/metrics-summary.json
+site/commit-log.json
 node_modules/
 dashboard/node_modules/
 dashboard/dist/
 dashboard/public/metrics.json
+dashboard/public/metrics-summary.json
+dashboard/public/commit-log.json
 site/*.js
 site/*.css
 site/assets/

@@ -1,24 +1,36 @@
 import type {
-  ActivityMetrics,
   ActivityRow,
   CommitRecord,
   CommitType,
   DailyMetrics,
   FilterState,
   HourlyMetrics,
+  ImpactBreakdown,
+  ImpactCategory,
   MetricsData,
   NamedMetrics,
+  RawActivityRow,
+  RawCommitRecord,
+  ScoredMetrics,
+  SizeBucket,
+  SizeBuckets,
   SummaryStats,
   WeeklyMetrics,
 } from '../types/metrics'
+import { activityKey, commitContributionFor, getContributionIndex } from './contributions'
 import { addDays, daysBetween, isWithinRange, parseISODate, startOfWeek, toISODate } from './dateUtils'
+import { getTimezoneOption, hourInZone } from './timezones'
 
 export const COMMIT_TYPES: CommitType[] = ['feature', 'fix', 'refactor', 'test', 'docs', 'chore', 'other']
+export const SIZE_BUCKETS: SizeBucket[] = ['small', 'medium', 'large', 'xlarge']
 
-const NUMBER_FIELDS: (keyof Omit<ActivityMetrics, 'commit_types'>)[] = [
+const NUMBER_FIELDS: (keyof Omit<ScoredMetrics, 'commit_types' | 'impact' | 'size_buckets' | 'size_buckets_raw' | 'contributions_engineering' | 'contributions_raw'>)[] = [
+  'contributions',
   'commits',
   'local_commits',
   'merge_commits',
+  'prs',
+  'reversals',
   'additions',
   'deletions',
   'updated_lines',
@@ -28,11 +40,27 @@ const NUMBER_FIELDS: (keyof Omit<ActivityMetrics, 'commit_types'>)[] = [
   'files_changed',
 ]
 
-export function emptyActivityMetrics(): ActivityMetrics {
+const IMPACT_FIELDS: (keyof ImpactBreakdown[ImpactCategory])[] = ['additions', 'deletions', 'updated_lines', 'lines_added', 'lines_deleted', 'changed_lines', 'files_changed']
+const IMPACT_CATEGORIES: ImpactCategory[] = ['engineering', 'generated', 'artifact', 'reversal']
+
+function emptySizeBuckets(): SizeBuckets {
+  return { small: 0, medium: 0, large: 0, xlarge: 0 }
+}
+
+function emptyImpact(): ImpactBreakdown {
+  const values = () => ({ additions: 0, deletions: 0, updated_lines: 0, lines_added: 0, lines_deleted: 0, changed_lines: 0, files_changed: 0 })
+  return { engineering: values(), generated: values(), artifact: values(), reversal: values() }
+}
+
+export function emptyActivityMetrics(): ScoredMetrics {
   return {
+    contributions: 0,
     commits: 0,
     local_commits: 0,
     merge_commits: 0,
+    prs: 0,
+    reversals: 0,
+    size_buckets: emptySizeBuckets(),
     additions: 0,
     deletions: 0,
     updated_lines: 0,
@@ -41,23 +69,55 @@ export function emptyActivityMetrics(): ActivityMetrics {
     changed_lines: 0,
     files_changed: 0,
     commit_types: { feature: 0, fix: 0, refactor: 0, test: 0, docs: 0, chore: 0, other: 0 },
+    impact: emptyImpact(),
   }
 }
 
-export function addMetrics(target: ActivityMetrics, source: ActivityMetrics): void {
+export function addMetrics(target: ScoredMetrics, source: ScoredMetrics): void {
   for (const field of NUMBER_FIELDS) target[field] += source[field]
+  for (const bucket of SIZE_BUCKETS) target.size_buckets[bucket] += source.size_buckets?.[bucket] ?? 0
   for (const type of COMMIT_TYPES) target.commit_types[type] += source.commit_types[type] ?? 0
+  for (const category of IMPACT_CATEGORIES) {
+    for (const field of IMPACT_FIELDS) target.impact[category][field] += source.impact?.[category]?.[field] ?? 0
+  }
+}
+
+function withActivityImpactMode(item: RawActivityRow, mode: FilterState['impactMode'], fallbackContributions: number): ActivityRow {
+  const impact = item.impact ?? emptyImpact()
+  const precomputed = mode === 'raw' ? item.contributions_raw : item.contributions_engineering
+  const contributions = typeof precomputed === 'number' ? precomputed : fallbackContributions
+  const prs = item.prs ?? 0
+  const reversals = item.reversals ?? 0
+  const rawBuckets = mode === 'raw' ? item.size_buckets_raw ?? item.size_buckets : item.size_buckets
+  const size_buckets: SizeBuckets = rawBuckets ? { ...emptySizeBuckets(), ...rawBuckets } : emptySizeBuckets()
+  if (mode === 'raw') return { ...item, impact, contributions, prs, reversals, size_buckets }
+  return { ...item, impact, ...impact.engineering, contributions, prs, reversals, size_buckets }
+}
+
+function withCommitImpactMode(item: RawCommitRecord, mode: FilterState['impactMode']): CommitRecord {
+  const contribution = commitContributionFor(item, mode)
+  if (mode === 'raw') return { ...item, contribution }
+  return { ...item, ...item.impact.engineering, contribution }
 }
 
 export function getFilteredActivity(data: MetricsData, filters: FilterState): ActivityRow[] {
   const repos = new Set(filters.selectedRepos)
   const people = new Set(filters.selectedPeople)
+  let index: Map<string, { engineering: number; raw: number }> | null = null
   return data.activity.filter(
     row =>
       (repos.size === 0 || repos.has(row.repo)) &&
       (people.size === 0 || people.has(row.person)) &&
       isWithinRange(row.date, filters.dateRange.from, filters.dateRange.to),
-  )
+  ).map(row => {
+    const hasPrecomputed = typeof (filters.impactMode === 'raw' ? row.contributions_raw : row.contributions_engineering) === 'number'
+    if (hasPrecomputed) {
+      return withActivityImpactMode(row, filters.impactMode, 0)
+    }
+    if (!index) index = getContributionIndex(data)
+    const scores = index.get(activityKey(row.date, row.repo, row.person))
+    return withActivityImpactMode(row, filters.impactMode, (filters.impactMode === 'raw' ? scores?.raw : scores?.engineering) ?? 0)
+  })
 }
 
 export function getFilteredCommits(data: MetricsData, filters: FilterState): CommitRecord[] {
@@ -68,14 +128,20 @@ export function getFilteredCommits(data: MetricsData, filters: FilterState): Com
       (repos.size === 0 || repos.has(commit.repo)) &&
       (people.size === 0 || people.has(commit.person)) &&
       isWithinRange(commit.date, filters.dateRange.from, filters.dateRange.to),
-  )
+  ).map(commit => withCommitImpactMode(commit, filters.impactMode))
 }
 
-export function getHourlyData(commits: CommitRecord[]): HourlyMetrics[] {
-  const hourly = Array.from({ length: 24 }, (_, hour) => ({ hour, commits: 0, changed_lines: 0 }))
+// `timezone` is a TIMEZONE_OPTIONS id. The default reads each commit on the
+// clock its author recorded; any other option re-reads the same instant on one
+// shared clock, so a distributed team lands on a comparable 24-hour axis.
+export function getHourlyData(commits: CommitRecord[], timezone = 'author'): HourlyMetrics[] {
+  const zone = getTimezoneOption(timezone).zone
+  const hourly = Array.from({ length: 24 }, (_, hour) => ({ hour, commits: 0, changed_lines: 0, contributions: 0 }))
   for (const commit of commits) {
-    hourly[commit.hour].commits += 1
-    hourly[commit.hour].changed_lines += commit.changed_lines
+    const hour = zone ? hourInZone(commit.timestamp, zone) : commit.hour
+    hourly[hour].commits += 1
+    hourly[hour].changed_lines += commit.changed_lines
+    hourly[hour].contributions += commit.contribution
   }
   return hourly
 }
@@ -88,6 +154,29 @@ export function getDailyMetrics(rows: ActivityRow[]): DailyMetrics[] {
     daily.set(row.date, item)
   }
   return [...daily.values()].sort((a, b) => a.date.localeCompare(b.date))
+}
+
+// A day or week with no commits is still part of the period. Charts must plot
+// it as an empty slot, otherwise the axis silently closes the gap and an idle
+// stretch reads as continuous delivery.
+export function fillDailyRange(daily: DailyMetrics[], from: Date, to: Date): DailyMetrics[] {
+  const byDate = new Map(daily.map(row => [row.date, row]))
+  const series: DailyMetrics[] = []
+  for (let cursor = new Date(from); cursor <= to; cursor = addDays(cursor, 1)) {
+    const date = toISODate(cursor)
+    series.push(byDate.get(date) ?? { date, ...emptyActivityMetrics() })
+  }
+  return series
+}
+
+export function fillWeeklyRange(weekly: WeeklyMetrics[], from: Date, to: Date): WeeklyMetrics[] {
+  const byWeek = new Map(weekly.map(row => [row.week_start, row]))
+  const series: WeeklyMetrics[] = []
+  for (let cursor = startOfWeek(from); cursor <= to; cursor = addDays(cursor, 7)) {
+    const week_start = toISODate(cursor)
+    series.push(byWeek.get(week_start) ?? { week_start, ...emptyActivityMetrics() })
+  }
+  return series
 }
 
 export function getWeeklyMetrics(rows: ActivityRow[]): WeeklyMetrics[] {
@@ -112,7 +201,7 @@ export function getRepoTotals(rows: ActivityRow[], data: MetricsData): NamedMetr
     addMetrics(item, row)
     totals.set(row.repo, item)
   }
-  return [...totals.values()].sort((a, b) => b.commits - a.commits)
+  return [...totals.values()].sort((a, b) => b.contributions - a.contributions)
 }
 
 export function getContributorTotals(rows: ActivityRow[], data: MetricsData): NamedMetrics[] {
@@ -127,7 +216,7 @@ export function getContributorTotals(rows: ActivityRow[], data: MetricsData): Na
     addMetrics(item, row)
     totals.set(row.person, item)
   }
-  return [...totals.values()].sort((a, b) => b.commits - a.commits)
+  return [...totals.values()].sort((a, b) => b.contributions - a.contributions)
 }
 
 function calculateStreaks(dates: string[], rangeEnd: Date): { current: number; longest: number } {
@@ -176,12 +265,15 @@ export function getSummaryStats(rows: ActivityRow[], data: MetricsData, filters:
   return {
     ...totals,
     active_days: dates.size,
+    commits_per_pr: totals.prs > 0 ? totals.commits / totals.prs : 0,
+    revert_rate: totals.commits > 0 ? (totals.reversals / totals.commits) * 100 : 0,
     contributors: people.size,
     active_repos: repos.size,
     activity_rate: rangeDays > 0 ? (dates.size / rangeDays) * 100 : 0,
     current_streak: streaks.current,
     longest_streak: streaks.longest,
     average_commit_size: totals.commits > 0 ? Math.round(totals.changed_lines / totals.commits) : 0,
+    contributions_per_active_day: dates.size > 0 ? totals.contributions / dates.size : 0,
     top_repo: repoTotals[0]?.name ?? '—',
     busiest_day: busiest ? { date: busiest.date, commits: busiest.commits } : null,
   }

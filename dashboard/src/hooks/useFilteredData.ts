@@ -1,12 +1,12 @@
 import { useMemo } from 'react'
 import type { FilterState, MetricsData } from '../types/metrics'
 import {
+  fillWeeklyRange,
   getCommitTypeData,
   getContributorTotals,
   getDailyMetrics,
   getFilteredActivity,
   getFilteredCommits,
-  getHourlyData,
   getRepoTotals,
   getSummaryStats,
   getWeekdayData,
@@ -25,7 +25,6 @@ export function useFilteredData(data: MetricsData | null, filters: FilterState) 
         contributorTotals: [],
         weekdayData: [],
         commitTypeData: [],
-        hourlyData: [],
         summary: null,
       }
     }
@@ -36,12 +35,11 @@ export function useFilteredData(data: MetricsData | null, filters: FilterState) 
       activity,
       commits,
       daily,
-      weekly: getWeeklyMetrics(activity),
+      weekly: fillWeeklyRange(getWeeklyMetrics(activity), filters.dateRange.from, filters.dateRange.to),
       repoTotals: getRepoTotals(activity, data),
       contributorTotals: getContributorTotals(activity, data),
       weekdayData: getWeekdayData(daily),
       commitTypeData: getCommitTypeData(activity),
-      hourlyData: getHourlyData(commits),
       summary: getSummaryStats(activity, data, filters),
     }
   }, [data, filters])
