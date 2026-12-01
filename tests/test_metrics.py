@@ -21,9 +21,13 @@ class MetricsTests(unittest.TestCase):
 
     def test_all_configured_repositories_are_unique(self):
         repository_ids = [repository["id"] for repository in CONFIG["repositories"]]
-        self.assertEqual(14, len(repository_ids))
-        self.assertEqual(14, len(set(repository_ids)))
-        self.assertTrue({"ov-submitter", "ov-website2", "claude-plugins", "immi-scrapper", "ov-agents"}.issubset(repository_ids))
+        self.assertEqual(21, len(repository_ids))
+        self.assertEqual(21, len(set(repository_ids)))
+        self.assertTrue({
+            "ov-submitter", "ov-website2", "claude-plugins", "immi-scrapper", "ov-agents",
+            "ov-admin-schools", "onevisa-aws-cdk", "gtm-engine", "ov-advisor",
+            "ov-second-chance", "ov-cards", "ov-surya-worker",
+        }.issubset(repository_ids))
 
     def test_beto_aliases_normalize_to_one_person(self):
         for name, email in (("Alberto", "alberto@example.test"), ("Alberto Alcaraz", "beto@example.test"),

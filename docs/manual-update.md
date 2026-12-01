@@ -20,7 +20,8 @@ For repositories with remotes, fetch current remote history without resetting, c
 for repository in \
   ov-capture-frontend ov-capture-backend ov-admin ov-superadmin ov-cms \
   ov-translator ov-submitter ov-website2 ov-control-center ov-qa ov-pulse \
-  claude-plugins; do
+  claude-plugins ov-admin-schools onevisa-aws-cdk gtm-engine ov-advisor \
+  ov-second-chance ov-cards ov-surya-worker; do
   git -C "../$repository" fetch --all --prune
 done
 ```
@@ -46,7 +47,7 @@ jq '{schema_version, generated_at, repo_count, commits: (.commit_log | length), 
 Expected invariants:
 
 - `schema_version` is `3`.
-- `repo_count` is `14` while all configured checkouts are available.
+- `repo_count` is `21` while all configured checkouts are available.
 - `warnings` is empty or every warning is understood before publishing.
 - `commit_log` contains no author email, raw author name, or local-only indicator.
 

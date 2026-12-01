@@ -1,6 +1,6 @@
 # OneVisa Engineering Pulse
 
-An engineering activity dashboard spanning fourteen configured OneVisa repositories:
+An engineering activity dashboard spanning twenty-one configured OneVisa repositories:
 
 - Capture Frontend (`ov-capture-frontend`)
 - Capture Backend (`ov-capture-backend`)
@@ -14,6 +14,13 @@ An engineering activity dashboard spanning fourteen configured OneVisa repositor
 - QA (`ov-qa`)
 - Pulse (`ov-pulse`)
 - Claude Plugins (`claude-plugins`)
+- Admin Schools (`ov-admin-schools`)
+- AWS Infrastructure (`onevisa-aws-cdk`)
+- GTM Engine (`gtm-engine`)
+- Advisor (`ov-advisor`)
+- Second Chance (`ov-second-chance`)
+- Cards (`ov-cards`)
+- Surya OCR Worker (`ov-surya-worker`)
 - IMMI Scrapper (`immi-scrapper`)
 - Agents (`ov-agents`)
 
@@ -73,7 +80,7 @@ npm ci
 npm run dev
 ```
 
-The collector writes both `site/metrics.json` and `dashboard/public/metrics.json`. A local run includes all fourteen configured repositories and commits from their unpublished branches. The optional manual GitHub Actions run clones the twelve repositories hosted by `onevisa-ai`. `immi-scrapper` and `ov-agents` currently have no GitHub remotes, so they are available only to local manual generation until remotes exist.
+The collector writes `site/metrics.json`, `site/metrics-summary.json`, and `site/commit-log.json` (plus mirrors under `dashboard/public/`). A local run includes all twenty-one configured repositories and commits from their unpublished branches. The optional manual GitHub Actions run clones the nineteen repositories hosted by `onevisa-ai`. `immi-scrapper` and `ov-agents` currently have no GitHub remotes, so they are available only to local manual generation until remotes exist.
 
 To use a different checkout root or output file:
 

@@ -41,6 +41,13 @@ jobs:
           ov-qa|ov-qa
           ov-pulse|ov-pulse
           claude-plugins|claude-plugins
+          ov-admin-schools|ov-admin-schools
+          onevisa-aws-cdk|onevisa-aws-cdk
+          gtm-engine|gtm-engine
+          ov-advisor|ov-advisor
+          ov-second-chance|ov-second-chance
+          ov-cards|ov-cards
+          ov-surya-worker|ov-surya-worker
           REPOSITORIES
 
       - name: Verify and generate metrics

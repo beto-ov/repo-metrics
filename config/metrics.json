@@ -63,6 +63,41 @@
       "historical_owners": ["onevisa-ai", "beto-ov", "KurtKobalt"]
     },
     {
+      "id": "ov-admin-schools",
+      "display_name": "Admin Schools",
+      "historical_owners": ["onevisa-ai", "beto-ov", "KurtKobalt"]
+    },
+    {
+      "id": "onevisa-aws-cdk",
+      "display_name": "AWS Infrastructure",
+      "historical_owners": ["onevisa-ai"]
+    },
+    {
+      "id": "gtm-engine",
+      "display_name": "GTM Engine",
+      "historical_owners": ["onevisa-ai"]
+    },
+    {
+      "id": "ov-advisor",
+      "display_name": "Advisor",
+      "historical_owners": ["onevisa-ai"]
+    },
+    {
+      "id": "ov-second-chance",
+      "display_name": "Second Chance",
+      "historical_owners": ["onevisa-ai"]
+    },
+    {
+      "id": "ov-cards",
+      "display_name": "Cards",
+      "historical_owners": ["onevisa-ai"]
+    },
+    {
+      "id": "ov-surya-worker",
+      "display_name": "Surya OCR Worker",
+      "historical_owners": ["onevisa-ai"]
+    },
+    {
       "id": "immi-scrapper",
       "display_name": "IMMI Scrapper",
       "github_owner": "",
@@ -91,7 +126,8 @@
       "antigravity agent",
       "google-labs-jules",
       "moss",
-      "openclaw"
+      "openclaw",
+      "cursor agent"
     ]
   },
   "people": [
@@ -109,7 +145,7 @@
       "login": "alexisroque",
       "avatar_url": "",
       "kind": "human",
-      "aliases": ["Alexis", "Alexis Roqué", "alexisroque", "ov-alexis-roque"]
+      "aliases": ["Alexis", "Alexis Roqué", "alexisroque", "ov-alexis-roque", "alexisroquemrf"]
     },
     {
       "id": "juan",
