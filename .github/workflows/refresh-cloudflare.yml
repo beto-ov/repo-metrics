@@ -1,0 +1,97 @@
+name: Refresh Engineering Pulse (Cloudflare)
+
+on:
+  workflow_dispatch: {}
+
+concurrency:
+  group: refresh-cloudflare
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  refresh-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check required secrets
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error::CLOUDFLARE_API_TOKEN secret is not configured in this repository."
+            exit 1
+          fi
+
+      - name: Check out dashboard
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Clone configured OneVisa repositories
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          METRICS_REPOS_ROOT: ${{ runner.temp }}/onevisa-repositories
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          root = Path(os.environ["METRICS_REPOS_ROOT"])
+          root.mkdir(parents=True, exist_ok=True)
+          config = json.load(open("config/metrics.json", encoding="utf-8"))
+          default_owner = config["owner"]
+
+          for repo in config["repositories"]:
+              if repo.get("local_repository"):
+                  continue
+              owner = repo.get("github_owner", default_owner)
+              if not owner:
+                  continue
+              gh_name = repo.get("github_name", repo["id"])
+              directory = root / repo.get("directory", repo["id"])
+              result = subprocess.run(
+                  ["gh", "repo", "clone", f"{owner}/{gh_name}", str(directory), "--", "--quiet", "--single-branch"],
+                  check=False,
+              )
+              if result.returncode != 0:
+                  print(f"::warning::Could not clone {owner}/{gh_name}", file=sys.stderr)
+          PY
+
+      - name: Verify and generate metrics
+        env:
+          GITHUB_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          METRICS_REPOS_ROOT: ${{ runner.temp }}/onevisa-repositories
+        run: |
+          python3 -m unittest discover -s tests
+          python3 -m py_compile scripts/metrics.py
+          python3 scripts/metrics.py
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+
+      - name: Install and verify dashboard and worker
+        run: |
+          node --test tests/test_worker.mjs
+          npm --prefix dashboard ci
+          npm --prefix dashboard run test
+          npm --prefix dashboard run lint
+
+      - name: Build and validate Cloudflare package
+        run: bash scripts/deploy-cloudflare.sh --dry-run
+
+      - name: Deploy to Cloudflare Workers
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || '12f9ed5042ad1708f481b3e36c36c5cb' }}
+        run: npx --yes wrangler@4 deploy

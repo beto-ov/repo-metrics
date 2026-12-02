@@ -23,3 +23,10 @@ html_handling = "none"
 [[routes]]
 pattern = "engineering.onevisa.ai"
 custom_domain = true
+
+# On-demand data refresh target (the GitHub token itself is stored as a
+# Cloudflare Worker secret via `npx wrangler secret put GITHUB_REFRESH_TOKEN`).
+[vars]
+GITHUB_REFRESH_REPO = "beto-ov/repo-metrics"
+GITHUB_REFRESH_WORKFLOW = "refresh-cloudflare.yml"
+GITHUB_REFRESH_REF = "main"

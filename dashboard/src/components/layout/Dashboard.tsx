@@ -21,10 +21,11 @@ import {
 } from '../charts'
 import { LoadingSpinner } from '../shared/LoadingSpinner'
 import { FilterBar } from './FilterBar'
+import { Footer } from './Footer'
 import { Header } from './Header'
 
 export function Dashboard() {
-  const { data, loading, commitsLoading, error } = useMetrics()
+  const { data, loading, commitsLoading, error, reload } = useMetrics()
   const filters = useFilters()
   const [selectedPeriod, setSelectedPeriod] = useState<PeriodSelection | null>(null)
   const closePeriod = useCallback(() => setSelectedPeriod(null), [])
@@ -133,10 +134,7 @@ export function Dashboard() {
         <ChangeHealth rows={activity} />
 
         <DataCoverage data={data} />
-        <footer className="dashboard-footer">
-          <span>OneVisa engineering pulse</span>
-          <p>Canonical Git history unified across repository transfers and contributor aliases. Metrics are deduplicated by SHA.</p>
-        </footer>
+        <Footer data={data} onReload={reload} />
       </main>
 
       {selectedPeriod && (

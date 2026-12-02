@@ -128,3 +128,17 @@ This keeps `site/index.html` compatible with the manual GitHub Pages workflow.
 ## Optional manual GitHub Pages publication
 
 `.github/workflows/metrics.yml` has only a `workflow_dispatch` trigger. Running it from the GitHub Actions UI refreshes the GitHub Pages copy from organization-hosted repositories. It does not update `engineering.onevisa.ai`, and it cannot include `immi-scrapper` or `ov-agents` until those repositories have remotes.
+
+## On-demand refresh button in the footer
+
+The dashboard footer displays the last-updated timestamp alongside a compact refresh button that calls `POST /api/refresh` on `sites/worker.js` and polls `GET /api/refresh/status` until `.github/workflows/refresh-cloudflare.yml` finishes rebuilding and deploying to Cloudflare Workers, then reloads the fresh JSON in place.
+
+Required one-time secrets for the live refresh button:
+
+1. **Cloudflare Worker secret** (`npx --yes wrangler@4 secret put GITHUB_REFRESH_TOKEN`): a fine-grained GitHub PAT with `Actions: Read and write` on `beto-ov/repo-metrics`.
+2. **GitHub repository secrets** on `beto-ov/repo-metrics`:
+   - `GH_PAT`: read access to the configured `onevisa-ai` repositories.
+   - `CLOUDFLARE_API_TOKEN`: Cloudflare token with Workers Scripts:Edit (account) plus Workers Routes:Edit and DNS:Edit on the `onevisa.ai` zone.
+   - `CLOUDFLARE_ACCOUNT_ID` (optional; defaults to `12f9ed5042ad1708f481b3e36c36c5cb`).
+
+Note: GitHub Actions can only clone repositories with GitHub remotes (the 19 `onevisa-ai` repositories). Local-only repositories (`immi-scrapper` and `ov-agents`) require a local manual run via `python3 scripts/metrics.py` + `bash scripts/deploy-cloudflare.sh`.

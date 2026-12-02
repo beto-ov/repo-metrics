@@ -27,6 +27,17 @@ export function formatDateTime(value: string): string {
   return new Date(value).toLocaleString('en', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 }
 
+export function formatFullDateTime(value: string): string {
+  return new Date(value).toLocaleString('en', {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZoneName: 'short',
+  })
+}
+
 export function formatWeekLabel(value: string): string {
   return formatDate(value, { month: 'short', day: 'numeric' })
 }

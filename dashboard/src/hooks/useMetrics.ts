@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { MetricsData, RawCommitRecord } from '../types/metrics'
 
 interface UseMetricsResult {
@@ -6,6 +6,7 @@ interface UseMetricsResult {
   loading: boolean
   commitsLoading: boolean
   error: string | null
+  reload: () => Promise<MetricsData | null>
 }
 
 // Progressive load: fetch the small pre-aggregated summary (~130 KB gz) for
@@ -17,6 +18,7 @@ export function useMetrics(): UseMetricsResult {
   const [loading, setLoading] = useState(true)
   const [commitsLoading, setCommitsLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const reloadControllerRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -71,8 +73,60 @@ export function useMetrics(): UseMetricsResult {
     }
 
     void load()
-    return () => controller.abort()
+    return () => {
+      controller.abort()
+      reloadControllerRef.current?.abort()
+    }
   }, [])
 
-  return { data, loading, commitsLoading, error }
+  const reload = useCallback(async (): Promise<MetricsData | null> => {
+    reloadControllerRef.current?.abort()
+    const controller = new AbortController()
+    reloadControllerRef.current = controller
+
+    const base = import.meta.env.BASE_URL || '/'
+    const bust = `?t=${Date.now()}`
+
+    try {
+      const [summaryResponse, commitsResponse] = await Promise.all([
+        fetch(`${base}metrics-summary.json${bust}`, {
+          cache: 'no-store',
+          signal: controller.signal,
+        }),
+        fetch(`${base}commit-log.json${bust}`, {
+          cache: 'no-store',
+          signal: controller.signal,
+        }).catch(() => null),
+      ])
+
+      if (summaryResponse.ok) {
+        const summary = (await summaryResponse.json()) as MetricsData
+        let commitLog: RawCommitRecord[] = summary.commit_log ?? []
+        if (commitsResponse && commitsResponse.ok) {
+          commitLog = (await commitsResponse.json()) as RawCommitRecord[]
+        }
+        const merged: MetricsData = { ...summary, commit_log: commitLog }
+        setData(merged)
+        setCommitsLoading(false)
+        setError(null)
+        return merged
+      }
+
+      const fullResponse = await fetch(`${base}metrics.json${bust}`, {
+        cache: 'no-store',
+        signal: controller.signal,
+      })
+      if (!fullResponse.ok) throw new Error(`HTTP ${fullResponse.status}`)
+      const full = (await fullResponse.json()) as MetricsData
+      setData(full)
+      setCommitsLoading(false)
+      setError(null)
+      return full
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') return null
+      throw err
+    }
+  }, [])
+
+  return { data, loading, commitsLoading, error, reload }
 }
