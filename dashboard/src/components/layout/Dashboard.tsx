@@ -2,11 +2,13 @@ import { useCallback, useMemo, useState } from 'react'
 import { useFilters } from '../../context/FilterContext'
 import { useFilteredData } from '../../hooks/useFilteredData'
 import { useMetrics } from '../../hooks/useMetrics'
+import type { AISummaryInitialScope } from '../../types/aiSummary'
 import type { PeriodSelection } from '../../types/metrics'
-import { formatDateRange } from '../../utils/dateUtils'
+import { addDays, formatDateRange, parseISODate, toISODate } from '../../utils/dateUtils'
 import { DataCoverage, SummaryCards } from '../cards'
 import {
   ActivityTimeline,
+  AISummaryModal,
   ChangeHealth,
   ComparisonChart,
   ContributionHeatmap,
@@ -28,7 +30,26 @@ export function Dashboard() {
   const { data, loading, commitsLoading, error, reload } = useMetrics()
   const filters = useFilters()
   const [selectedPeriod, setSelectedPeriod] = useState<PeriodSelection | null>(null)
+  const [aiSummaryScope, setAiSummaryScope] = useState<AISummaryInitialScope | null>(null)
   const closePeriod = useCallback(() => setSelectedPeriod(null), [])
+  const closeAISummary = useCallback(() => setAiSummaryScope(null), [])
+
+  const openDefaultAISummary = useCallback(() => {
+    const latest = data?.data_range.latest_date ?? toISODate(new Date())
+    const from = toISODate(addDays(parseISODate(latest), -6))
+    setAiSummaryScope({
+      from,
+      to: latest,
+      people: filters.selectedPeople,
+      repos: filters.selectedRepos,
+      preset: '7d',
+    })
+  }, [data?.data_range.latest_date, filters.selectedPeople, filters.selectedRepos])
+
+  const openPeriodAISummary = useCallback((scope: AISummaryInitialScope) => {
+    setSelectedPeriod(null)
+    setAiSummaryScope(scope)
+  }, [])
   const { activity, commits, daily, repoTotals, contributorTotals, weekdayData, commitTypeData, summary } = useFilteredData(data, filters)
 
   const languages = useMemo(() => {
@@ -77,7 +98,7 @@ export function Dashboard() {
           </div>
         </div>
 
-        <FilterBar data={data} />
+        <FilterBar data={data} onOpenAISummary={openDefaultAISummary} />
         <ContributionHeatmap
           daily={daily}
           activity={activity}
@@ -143,6 +164,15 @@ export function Dashboard() {
           data={data}
           impactMode={filters.impactMode}
           onClose={closePeriod}
+          onOpenAISummary={openPeriodAISummary}
+        />
+      )}
+
+      {aiSummaryScope && (
+        <AISummaryModal
+          data={data}
+          initialScope={aiSummaryScope}
+          onClose={closeAISummary}
         />
       )}
     </>

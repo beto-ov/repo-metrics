@@ -11,6 +11,16 @@ const DEFAULT_WORKFLOW = 'refresh-cloudflare.yml'
 const DEFAULT_REF = 'main'
 const DEFAULT_COOLDOWN_SECONDS = 120
 
+const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1'
+const DEFAULT_OPENAI_MODEL = 'gpt-6.1-terra'
+const DEFAULT_WORKERS_AI_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast'
+const MAX_SUMMARY_RANGE_DAYS = 366
+const MAX_PROMPT_ITEMS = 240
+const SUMMARY_CACHE_TTL_SECONDS = 3600
+const VALID_TOPIC_CATEGORIES = new Set(['feature', 'fix', 'infrastructure', 'quality', 'ops'])
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+const LEDGER_SUBJECT_RE = /^(?:chore\(ledger\)|ledger)\s*:/i
+
 function withHeaders(response, pathname) {
   const headers = new Headers(response.headers)
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) headers.set(name, value)
@@ -38,6 +48,26 @@ function getRefreshConfig(env) {
   const parsedCooldown = Number.parseInt(String(env?.REFRESH_COOLDOWN_SECONDS ?? DEFAULT_COOLDOWN_SECONDS), 10)
   const cooldownSeconds = Number.isFinite(parsedCooldown) && parsedCooldown >= 0 ? parsedCooldown : DEFAULT_COOLDOWN_SECONDS
   return { token, repo, workflow, ref, cooldownSeconds }
+}
+
+function getSummaryConfig(env) {
+  const openaiApiKey = String(env?.OPENAI_API_KEY ?? '').trim()
+  const openaiBaseUrl = (String(env?.OPENAI_BASE_URL ?? DEFAULT_OPENAI_BASE_URL).trim() || DEFAULT_OPENAI_BASE_URL).replace(/\/+$/, '')
+  const openaiModel = String(env?.OPENAI_SUMMARY_MODEL ?? DEFAULT_OPENAI_MODEL).trim() || DEFAULT_OPENAI_MODEL
+  const workersAiModel = String(env?.WORKERS_AI_SUMMARY_MODEL ?? DEFAULT_WORKERS_AI_MODEL).trim() || DEFAULT_WORKERS_AI_MODEL
+  const hasWorkersAi = Boolean(env?.AI && typeof env.AI.run === 'function')
+  const provider = openaiApiKey ? 'openai' : hasWorkersAi ? 'workers_ai' : null
+  const model = provider === 'openai' ? openaiModel : provider === 'workers_ai' ? workersAiModel : null
+  return {
+    configured: provider !== null,
+    provider,
+    model,
+    openaiApiKey,
+    openaiBaseUrl,
+    openaiModel,
+    workersAiModel,
+    hasWorkersAi,
+  }
 }
 
 function githubHeaders(token) {
@@ -84,6 +114,759 @@ function isSameOriginRequest(request, url) {
     }
   }
   return true
+}
+
+function parseIsoDayUtc(value) {
+  if (typeof value !== 'string' || !ISO_DATE_RE.test(value)) return null
+  const [year, month, day] = value.split('-').map(Number)
+  const ms = Date.UTC(year, month - 1, day)
+  const date = new Date(ms)
+  if (
+    date.getUTCFullYear() !== year
+    || date.getUTCMonth() !== month - 1
+    || date.getUTCDate() !== day
+  ) {
+    return null
+  }
+  return ms
+}
+
+function cleanStringArray(value) {
+  if (!Array.isArray(value)) return []
+  const seen = new Set()
+  const result = []
+  for (const item of value) {
+    if (typeof item !== 'string') continue
+    const trimmed = item.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    result.push(trimmed)
+  }
+  return result
+}
+
+function isLedgerBookkeeping(commit) {
+  return commit?.repo === 'ov-control-center' && LEDGER_SUBJECT_RE.test(String(commit?.subject ?? ''))
+}
+
+function normalizeSubjectKey(subject) {
+  return String(subject ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+function commitEngineeringLines(commit) {
+  const eng = commit?.impact?.engineering?.changed_lines
+  return typeof eng === 'number' && Number.isFinite(eng) ? eng : Number(commit?.changed_lines ?? 0)
+}
+
+function commitPriorityScore(item) {
+  const typeWeight = item.type === 'feature'
+    ? 40
+    : item.type === 'fix'
+      ? 32
+      : item.type === 'refactor'
+        ? 22
+        : item.type === 'docs' || item.type === 'test'
+          ? 12
+          : 6
+  const sizeWeight = Math.min(35, Math.sqrt(Math.max(0, item.changed_lines)))
+  const repoCountWeight = Math.min(10, item.commits.length * 2)
+  return typeWeight + sizeWeight + repoCountWeight
+}
+
+export function prepareCommitsForSummary(commitLog, summaryMeta, options) {
+  const { from, to, people = [], repos = [], includeAutomation = false } = options
+  const peopleFilter = new Set(people)
+  const repoFilter = new Set(repos)
+  const metaPeople = Array.isArray(summaryMeta?.people) ? summaryMeta.people : []
+  const automationIds = new Set(metaPeople.filter(p => p.kind === 'automation').map(p => p.id))
+  const personNameById = new Map(metaPeople.map(p => [p.id, p.name || p.id]))
+  const reposMeta = summaryMeta?.repos && typeof summaryMeta.repos === 'object' ? summaryMeta.repos : {}
+
+  const matched = []
+  for (const commit of commitLog) {
+    if (!commit || typeof commit.date !== 'string') continue
+    if (commit.date < from || commit.date > to) continue
+    if (repoFilter.size > 0 && !repoFilter.has(commit.repo)) continue
+    if (peopleFilter.size > 0) {
+      if (!peopleFilter.has(commit.person)) continue
+    } else if (!includeAutomation && automationIds.has(commit.person)) {
+      continue
+    }
+    matched.push(commit)
+  }
+
+  const byPersonRaw = new Map()
+  for (const commit of matched) {
+    const list = byPersonRaw.get(commit.person) ?? []
+    list.push(commit)
+    byPersonRaw.set(commit.person, list)
+  }
+
+  const peopleStats = []
+  const compactedByPerson = new Map()
+  let filteredNoiseCount = 0
+
+  for (const [personId, personCommits] of byPersonRaw.entries()) {
+    const primary = personCommits.filter(c => !c.merge && !isLedgerBookkeeping(c))
+    const chosen = primary.length > 0 ? primary : personCommits
+    filteredNoiseCount += personCommits.length - chosen.length
+
+    const repoSet = new Set(personCommits.map(c => c.repo))
+    peopleStats.push({
+      id: personId,
+      name: personNameById.get(personId) ?? personId,
+      total_commits: personCommits.length,
+      signal_commits: chosen.length,
+      repos: [...repoSet],
+    })
+
+    // Deduplicate identical (repo, subject) pairs (e.g. cherry-picks / synced branches)
+    // while retaining all underlying commits so drilldown links stay complete.
+    const dedup = new Map()
+    for (const commit of chosen) {
+      const key = `${commit.repo}::${normalizeSubjectKey(commit.subject)}`
+      const existing = dedup.get(key)
+      const engLines = commitEngineeringLines(commit)
+      if (existing) {
+        existing.commits.push(commit)
+        existing.changed_lines += engLines
+        if (commit.date > existing.latest_date) existing.latest_date = commit.date
+        if (commit.date < existing.earliest_date) existing.earliest_date = commit.date
+      } else {
+        dedup.set(key, {
+          person: personId,
+          repo: commit.repo,
+          subject: String(commit.subject ?? '').trim().slice(0, 180),
+          type: commit.type || 'other',
+          earliest_date: commit.date,
+          latest_date: commit.date,
+          changed_lines: engLines,
+          commits: [commit],
+        })
+      }
+    }
+
+    const items = [...dedup.values()].sort((a, b) => {
+      if (b.latest_date !== a.latest_date) return b.latest_date.localeCompare(a.latest_date)
+      return b.changed_lines - a.changed_lines
+    })
+    compactedByPerson.set(personId, items)
+  }
+
+  peopleStats.sort((a, b) => b.total_commits - a.total_commits)
+
+  const totalUniqueItems = [...compactedByPerson.values()].reduce((sum, items) => sum + items.length, 0)
+  const selectedItems = []
+
+  if (totalUniqueItems <= MAX_PROMPT_ITEMS) {
+    for (const stat of peopleStats) {
+      selectedItems.push(...(compactedByPerson.get(stat.id) ?? []))
+    }
+  } else {
+    // Allocate a fair floor per person so smaller contributors are never crowded out.
+    const personCount = Math.max(1, peopleStats.length)
+    const floorPerPerson = Math.max(8, Math.floor((MAX_PROMPT_ITEMS * 0.45) / personCount))
+    const quotas = new Map()
+    let remaining = MAX_PROMPT_ITEMS
+
+    for (const stat of peopleStats) {
+      const available = (compactedByPerson.get(stat.id) ?? []).length
+      const take = Math.min(available, floorPerPerson)
+      quotas.set(stat.id, take)
+      remaining -= take
+    }
+
+    if (remaining > 0) {
+      const expandable = peopleStats
+        .map(stat => ({
+          id: stat.id,
+          surplus: Math.max(0, (compactedByPerson.get(stat.id) ?? []).length - (quotas.get(stat.id) ?? 0)),
+        }))
+        .filter(entry => entry.surplus > 0)
+      const totalSurplus = expandable.reduce((sum, entry) => sum + entry.surplus, 0)
+      if (totalSurplus > 0) {
+        for (const entry of expandable) {
+          const share = Math.min(entry.surplus, Math.floor((entry.surplus / totalSurplus) * remaining))
+          quotas.set(entry.id, (quotas.get(entry.id) ?? 0) + share)
+          remaining -= share
+        }
+        for (const entry of expandable) {
+          if (remaining <= 0) break
+          const current = quotas.get(entry.id) ?? 0
+          const available = (compactedByPerson.get(entry.id) ?? []).length
+          if (current < available) {
+            quotas.set(entry.id, current + 1)
+            remaining -= 1
+          }
+        }
+      }
+    }
+
+    for (const stat of peopleStats) {
+      const items = compactedByPerson.get(stat.id) ?? []
+      const limit = quotas.get(stat.id) ?? items.length
+      if (items.length <= limit) {
+        selectedItems.push(...items)
+      } else {
+        const picked = [...items]
+          .sort((a, b) => commitPriorityScore(b) - commitPriorityScore(a))
+          .slice(0, limit)
+          .sort((a, b) => b.latest_date.localeCompare(a.latest_date))
+        selectedItems.push(...picked)
+      }
+    }
+  }
+
+  const idToItem = new Map()
+  const indexedItems = selectedItems.map((item, idx) => {
+    const id = `c${idx + 1}`
+    const indexed = { id, ...item }
+    idToItem.set(id, indexed)
+    return indexed
+  })
+
+  const repoDisplayNames = {}
+  for (const commit of matched) {
+    if (!repoDisplayNames[commit.repo]) {
+      repoDisplayNames[commit.repo] = reposMeta[commit.repo]?.display_name || commit.repo
+    }
+  }
+
+  return {
+    totalCommits: matched.length,
+    filteredNoiseCount,
+    uniqueItemCount: totalUniqueItems,
+    promptItemCount: indexedItems.length,
+    truncated: totalUniqueItems > indexedItems.length,
+    peopleStats,
+    repoDisplayNames,
+    indexedItems,
+    idToItem,
+  }
+}
+
+function buildSummaryMessages(prepared, { from, to }) {
+  const systemPrompt = [
+    'You are an engineering lead writing an ultra-concise executive digest of Git commits for OneVisa.',
+    'Synthesize the commits into HIGH-LEVEL topics/initiatives so a leader can scan what the team and each member worked on in 15 seconds, then expand any topic one level down.',
+    '',
+    'Strict rules:',
+    '1. Keep topics VERY high-level and concise. Merge related commits across repos/PRs (including shared ticket IDs like OV-XXXX or shared features) into one cohesive topic.',
+    '2. Aim for 3 to 9 topics total across the timeframe (typically 2 to 5 topics per active member). NEVER create one topic per commit.',
+    '3. Every active member in the input MUST appear in at least one topic they worked on.',
+    '4. Topic titles must be 3 to 6 words in crisp product/engineering language (never raw commit prefixes like "feat(foo):").',
+    '5. Topic summaries must be 1 short sentence (max 20 words).',
+    '6. For each topic, include `contributors`: every person who contributed to that topic with a short 5–12 word `role` describing their specific part.',
+    '7. For each topic, include `details` (the "one level down" breakdown): 1 to 5 concise deliverables (6–15 words each), each attributed to one `person` ID, the relevant `repos`, and the exact `commit_ids` (e.g. ["c1","c4"]) supporting it.',
+    '8. Only use `person` IDs, `repo` IDs, and `commit_ids` present in the input. Never invent IDs, tickets, or facts.',
+    '9. `category` must be one of: "feature", "fix", "infrastructure", "quality", "ops".',
+    '10. Respond ONLY with a single valid JSON object matching this exact structure:',
+    '{"headline":"string","topics":[{"id":"topic-1","title":"string","summary":"string","category":"feature","contributors":[{"person":"id","role":"string"}],"details":[{"label":"string","person":"id","repos":["repo-id"],"commit_ids":["c1"]}]}]}',
+  ].join('\n')
+
+  const itemsByPerson = new Map()
+  for (const item of prepared.indexedItems) {
+    const list = itemsByPerson.get(item.person) ?? []
+    list.push(item)
+    itemsByPerson.set(item.person, list)
+  }
+
+  const lines = [
+    `Timeframe: ${from} to ${to}`,
+    `Active members: ${prepared.peopleStats.map(p => `${p.id} (${p.name})`).join(', ')}`,
+    `Repositories: ${Object.entries(prepared.repoDisplayNames).map(([id, name]) => `${id}=${name}`).join(', ')}`,
+    '',
+    'Commits grouped by member:',
+  ]
+
+  for (const stat of prepared.peopleStats) {
+    const items = itemsByPerson.get(stat.id) ?? []
+    if (items.length === 0) continue
+    lines.push('')
+    lines.push(`## ${stat.id} (${stat.name}) — ${stat.total_commits} commits`)
+    for (const item of items) {
+      const repeats = item.commits.length > 1 ? ` x${item.commits.length}` : ''
+      const lineStr = item.changed_lines > 0 ? ` ~${item.changed_lines}L` : ''
+      lines.push(`${item.id} | ${item.latest_date} | ${item.repo} | ${item.type}${lineStr}${repeats} | ${item.subject}`)
+    }
+  }
+
+  return [
+    { role: 'system', content: systemPrompt },
+    { role: 'user', content: lines.join('\n') },
+  ]
+}
+
+export function extractJsonObject(rawText) {
+  if (typeof rawText !== 'string') return null
+  const trimmed = rawText.trim()
+  if (!trimmed) return null
+  try {
+    return JSON.parse(trimmed)
+  } catch {
+    // Strip markdown code fences if present
+    const fenced = trimmed.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim()
+    try {
+      return JSON.parse(fenced)
+    } catch {
+      const start = fenced.indexOf('{')
+      const end = fenced.lastIndexOf('}')
+      if (start !== -1 && end > start) {
+        try {
+          return JSON.parse(fenced.slice(start, end + 1))
+        } catch {
+          return null
+        }
+      }
+      return null
+    }
+  }
+}
+
+function serializeCommitForClient(commit) {
+  return {
+    sha: commit.sha,
+    date: commit.date,
+    timestamp: commit.timestamp,
+    repo: commit.repo,
+    person: commit.person,
+    subject: commit.subject,
+    type: commit.type,
+    lines_added: commit.lines_added ?? 0,
+    updated_lines: commit.updated_lines ?? 0,
+    lines_deleted: commit.lines_deleted ?? 0,
+    changed_lines: commitEngineeringLines(commit),
+  }
+}
+
+export function normalizeSummaryOutput(parsed, prepared) {
+  const validPeople = new Set(prepared.peopleStats.map(p => p.id))
+  const validRepos = new Set(Object.keys(prepared.repoDisplayNames))
+  const rawTopics = Array.isArray(parsed?.topics) ? parsed.topics : []
+  const topics = []
+
+  for (let i = 0; i < rawTopics.length; i++) {
+    const raw = rawTopics[i]
+    if (!raw || typeof raw !== 'object') continue
+    const title = String(raw.title ?? '').trim()
+    if (!title) continue
+    const summary = String(raw.summary ?? '').trim()
+    const rawCategory = String(raw.category ?? '').trim().toLowerCase()
+    const category = VALID_TOPIC_CATEGORIES.has(rawCategory) ? rawCategory : 'feature'
+
+    const topicCommitBySha = new Map()
+    const topicRepos = new Set()
+    const topicPeopleFromCommits = new Set()
+
+    const rawDetails = Array.isArray(raw.details) ? raw.details : []
+    const details = []
+
+    for (let j = 0; j < rawDetails.length; j++) {
+      const det = rawDetails[j]
+      if (!det || typeof det !== 'object') continue
+      const label = String(det.label ?? '').trim()
+      if (!label) continue
+
+      const detailCommitsBySha = new Map()
+      const rawIds = Array.isArray(det.commit_ids) ? det.commit_ids : []
+      for (const rawId of rawIds) {
+        const key = String(rawId ?? '').trim()
+        const matchedItem = prepared.idToItem.get(key)
+        if (!matchedItem) continue
+        for (const commit of matchedItem.commits) {
+          if (!detailCommitsBySha.has(commit.sha)) detailCommitsBySha.set(commit.sha, commit)
+          if (!topicCommitBySha.has(commit.sha)) topicCommitBySha.set(commit.sha, commit)
+          topicRepos.add(commit.repo)
+          topicPeopleFromCommits.add(commit.person)
+        }
+      }
+
+      const detailCommits = [...detailCommitsBySha.values()]
+        .sort((a, b) => String(b.timestamp || b.date).localeCompare(String(a.timestamp || a.date)))
+
+      const rawPerson = String(det.person ?? '').trim()
+      const person = validPeople.has(rawPerson)
+        ? rawPerson
+        : detailCommits[0]?.person ?? null
+
+      const detailRepoSet = new Set(detailCommits.map(c => c.repo))
+      if (detailRepoSet.size === 0 && Array.isArray(det.repos)) {
+        for (const repoId of det.repos) {
+          const cleanRepo = String(repoId ?? '').trim()
+          if (validRepos.has(cleanRepo)) {
+            detailRepoSet.add(cleanRepo)
+            topicRepos.add(cleanRepo)
+          }
+        }
+      }
+
+      if (person) topicPeopleFromCommits.add(person)
+
+      details.push({
+        id: `topic-${i + 1}-detail-${j + 1}`,
+        label,
+        person,
+        repos: [...detailRepoSet],
+        commit_count: detailCommits.length,
+        commits: detailCommits.map(serializeCommitForClient),
+      })
+    }
+
+    const contributorRoleById = new Map()
+    const rawContributors = Array.isArray(raw.contributors) ? raw.contributors : []
+    for (const entry of rawContributors) {
+      if (!entry || typeof entry !== 'object') continue
+      const personId = String(entry.person ?? '').trim()
+      if (!validPeople.has(personId)) continue
+      const role = String(entry.role ?? '').trim()
+      if (!contributorRoleById.has(personId)) contributorRoleById.set(personId, role)
+    }
+
+    for (const personId of topicPeopleFromCommits) {
+      if (validPeople.has(personId) && !contributorRoleById.has(personId)) {
+        contributorRoleById.set(personId, '')
+      }
+    }
+
+    const topicCommits = [...topicCommitBySha.values()]
+      .sort((a, b) => String(b.timestamp || b.date).localeCompare(String(a.timestamp || a.date)))
+
+    const commitCountByPerson = new Map()
+    const reposByPerson = new Map()
+    for (const commit of topicCommits) {
+      commitCountByPerson.set(commit.person, (commitCountByPerson.get(commit.person) ?? 0) + 1)
+      const set = reposByPerson.get(commit.person) ?? new Set()
+      set.add(commit.repo)
+      reposByPerson.set(commit.person, set)
+    }
+
+    const contributors = [...contributorRoleById.entries()]
+      .map(([person, role]) => ({
+        person,
+        role: role || summary,
+        commit_count: commitCountByPerson.get(person) ?? 0,
+        repos: [...(reposByPerson.get(person) ?? [])],
+      }))
+      .sort((a, b) => b.commit_count - a.commit_count)
+
+    if (contributors.length === 0) continue
+
+    const changedLines = topicCommits.reduce((sum, c) => sum + commitEngineeringLines(c), 0)
+
+    topics.push({
+      id: `topic-${i + 1}`,
+      title,
+      summary,
+      category,
+      contributors,
+      repos: [...topicRepos],
+      commit_count: topicCommits.length,
+      changed_lines: changedLines,
+      details,
+      commits: topicCommits.map(serializeCommitForClient),
+    })
+  }
+
+  topics.sort((a, b) => b.commit_count - a.commit_count || b.changed_lines - a.changed_lines)
+
+  const headline = String(parsed?.headline ?? '').trim()
+    || (topics.length > 0
+      ? `Covered ${topics.length} high-level engineering ${topics.length === 1 ? 'topic' : 'topics'} across ${prepared.peopleStats.length} ${prepared.peopleStats.length === 1 ? 'member' : 'members'}.`
+      : 'No high-level topics could be synthesized for this timeframe.')
+
+  return { headline, topics }
+}
+
+async function callOpenAI(config, messages, fetchImpl = fetch) {
+  const isModernReasoningModel = /^(?:gpt-6|gpt-5|o1|o3|o4)/i.test(config.openaiModel)
+  const payload = {
+    model: config.openaiModel,
+    messages,
+    response_format: { type: 'json_object' },
+  }
+  if (isModernReasoningModel) {
+    payload.max_completion_tokens = 5000
+    payload.reasoning_effort = 'low'
+  } else {
+    payload.temperature = 0.2
+    payload.max_tokens = 2600
+  }
+
+  const response = await fetchImpl(`${config.openaiBaseUrl}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${config.openaiApiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  })
+
+  if (!response.ok) {
+    let message = `OpenAI request failed (HTTP ${response.status})`
+    try {
+      const errBody = await response.json()
+      if (errBody?.error?.message) message = `OpenAI error: ${errBody.error.message}`
+    } catch {
+      // ignore body parse failures
+    }
+    const err = new Error(message)
+    err.status = response.status
+    throw err
+  }
+
+  const data = await response.json()
+  const content = data?.choices?.[0]?.message?.content
+  const parsed = extractJsonObject(typeof content === 'string' ? content : '')
+  if (!parsed) {
+    throw new Error('OpenAI returned malformed JSON summary output.')
+  }
+  return { parsed, provider: 'openai', model: config.openaiModel }
+}
+
+async function callWorkersAI(config, env, messages) {
+  const result = await env.AI.run(config.workersAiModel, {
+    messages,
+    temperature: 0.2,
+    max_tokens: 2600,
+  })
+  const rawContent = typeof result === 'string'
+    ? result
+    : typeof result?.response === 'string'
+      ? result.response
+      : typeof result?.choices?.[0]?.message?.content === 'string'
+        ? result.choices[0].message.content
+        : result?.response && typeof result.response === 'object'
+          ? JSON.stringify(result.response)
+          : ''
+
+  const parsed = extractJsonObject(rawContent)
+  if (!parsed) {
+    throw new Error('Workers AI returned malformed JSON summary output.')
+  }
+  return { parsed, provider: 'workers_ai', model: config.workersAiModel }
+}
+
+async function generateWithFallback(config, env, messages, fetchImpl = fetch) {
+  if (config.openaiApiKey) {
+    try {
+      const result = await callOpenAI(config, messages, fetchImpl)
+      return { ...result, fallback_used: false }
+    } catch (openaiError) {
+      if (config.hasWorkersAi) {
+        const fallback = await callWorkersAI(config, env, messages)
+        return { ...fallback, fallback_used: true }
+      }
+      throw openaiError
+    }
+  }
+  if (config.hasWorkersAi) {
+    const result = await callWorkersAI(config, env, messages)
+    return { ...result, fallback_used: false }
+  }
+  throw new Error('No AI provider is configured.')
+}
+
+async function loadStaticAssetsForSummary(request, env) {
+  const [summaryResp, commitsResp] = await Promise.all([
+    env.ASSETS.fetch(new Request(new URL('/metrics-summary.json', request.url))),
+    env.ASSETS.fetch(new Request(new URL('/commit-log.json', request.url))),
+  ])
+
+  if (summaryResp.ok && commitsResp.ok) {
+    const [summaryMeta, commitLog] = await Promise.all([summaryResp.json(), commitsResp.json()])
+    return { summaryMeta, commitLog: Array.isArray(commitLog) ? commitLog : [] }
+  }
+
+  const fullResp = await env.ASSETS.fetch(new Request(new URL('/metrics.json', request.url)))
+  if (!fullResp.ok) {
+    throw new Error(`Could not load commit history assets (HTTP ${fullResp.status}).`)
+  }
+  const full = await fullResp.json()
+  return { summaryMeta: full, commitLog: Array.isArray(full?.commit_log) ? full.commit_log : [] }
+}
+
+function buildSummaryCacheKey(url, generatedAt, { from, to, people, repos, includeAutomation }) {
+  const cacheUrl = new URL('/__cache/ai-summary', url.origin)
+  cacheUrl.searchParams.set('v', '1')
+  cacheUrl.searchParams.set('gen', String(generatedAt || ''))
+  cacheUrl.searchParams.set('from', from)
+  cacheUrl.searchParams.set('to', to)
+  cacheUrl.searchParams.set('people', [...people].sort().join(','))
+  cacheUrl.searchParams.set('repos', [...repos].sort().join(','))
+  cacheUrl.searchParams.set('bots', includeAutomation ? '1' : '0')
+  return new Request(cacheUrl.toString(), { method: 'GET' })
+}
+
+function getDefaultCache() {
+  try {
+    if (typeof caches !== 'undefined' && caches?.default) return caches.default
+  } catch {
+    // ignore outside Workers runtime
+  }
+  return null
+}
+
+async function handleAISummaryStatus(request, env) {
+  if (request.method !== 'GET') {
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, { Allow: 'GET' })
+  }
+  const config = getSummaryConfig(env)
+  return jsonResponse({
+    configured: config.configured,
+    provider: config.provider,
+    model: config.model,
+    has_fallback: Boolean(config.openaiApiKey && config.hasWorkersAi),
+  })
+}
+
+async function handleAISummary(request, url, env, fetchImpl = fetch) {
+  if (request.method !== 'POST') {
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, { Allow: 'POST' })
+  }
+  if (!isSameOriginRequest(request, url)) {
+    return jsonResponse({ ok: false, error: 'Cross-origin AI summary requests are not allowed.' }, 403)
+  }
+
+  const config = getSummaryConfig(env)
+  if (!config.configured) {
+    return jsonResponse({
+      ok: false,
+      configured: false,
+      error: 'AI summaries are not configured on this worker. Set OPENAI_API_KEY via wrangler secret or bind Cloudflare Workers AI.',
+    }, 503)
+  }
+
+  let body
+  try {
+    body = await request.json()
+  } catch {
+    return jsonResponse({ ok: false, error: 'Invalid JSON request body.' }, 400)
+  }
+
+  const from = String(body?.from ?? '').trim()
+  const to = String(body?.to ?? '').trim()
+  const fromMs = parseIsoDayUtc(from)
+  const toMs = parseIsoDayUtc(to)
+  if (fromMs === null || toMs === null) {
+    return jsonResponse({ ok: false, error: 'Both "from" and "to" must be valid YYYY-MM-DD dates.' }, 400)
+  }
+  if (fromMs > toMs) {
+    return jsonResponse({ ok: false, error: '"from" date must be on or before "to" date.' }, 400)
+  }
+  const spanDays = Math.round((toMs - fromMs) / 86_400_000) + 1
+  if (spanDays > MAX_SUMMARY_RANGE_DAYS) {
+    return jsonResponse({ ok: false, error: `Timeframe cannot exceed ${MAX_SUMMARY_RANGE_DAYS} days.` }, 400)
+  }
+
+  const people = cleanStringArray(body?.people)
+  const repos = cleanStringArray(body?.repos)
+  const includeAutomation = Boolean(body?.includeAutomation)
+  const force = Boolean(body?.force)
+
+  let assets
+  try {
+    assets = await loadStaticAssetsForSummary(request, env)
+  } catch (err) {
+    return jsonResponse({ ok: false, error: err instanceof Error ? err.message : 'Failed to load commit history.' }, 502)
+  }
+
+  const cache = getDefaultCache()
+  const cacheKey = cache
+    ? buildSummaryCacheKey(url, assets.summaryMeta?.generated_at, { from, to, people, repos, includeAutomation })
+    : null
+
+  if (cache && cacheKey && !force) {
+    try {
+      const cached = await cache.match(cacheKey)
+      if (cached) {
+        const cachedPayload = await cached.json()
+        return jsonResponse({ ...cachedPayload, cached: true }, 200)
+      }
+    } catch {
+      // ignore cache read failures
+    }
+  }
+
+  const prepared = prepareCommitsForSummary(assets.commitLog, assets.summaryMeta, {
+    from,
+    to,
+    people,
+    repos,
+    includeAutomation,
+  })
+
+  if (prepared.totalCommits === 0) {
+    return jsonResponse({
+      ok: true,
+      cached: false,
+      provider: config.provider,
+      model: config.model,
+      fallback_used: false,
+      generated_at: new Date().toISOString(),
+      scope: { from, to, people, repos, includeAutomation },
+      stats: {
+        total_commits: 0,
+        filtered_noise: 0,
+        unique_items: 0,
+        analyzed_items: 0,
+        truncated: false,
+        people: [],
+      },
+      headline: 'No Git commits matched the selected timeframe and members.',
+      topics: [],
+    })
+  }
+
+  try {
+    const messages = buildSummaryMessages(prepared, { from, to })
+    const llmResult = await generateWithFallback(config, env, messages, fetchImpl)
+    const normalized = normalizeSummaryOutput(llmResult.parsed, prepared)
+
+    const responsePayload = {
+      ok: true,
+      cached: false,
+      provider: llmResult.provider,
+      model: llmResult.model,
+      fallback_used: llmResult.fallback_used,
+      generated_at: new Date().toISOString(),
+      scope: { from, to, people, repos, includeAutomation },
+      stats: {
+        total_commits: prepared.totalCommits,
+        filtered_noise: prepared.filteredNoiseCount,
+        unique_items: prepared.uniqueItemCount,
+        analyzed_items: prepared.promptItemCount,
+        truncated: prepared.truncated,
+        people: prepared.peopleStats,
+      },
+      headline: normalized.headline,
+      topics: normalized.topics,
+    }
+
+    if (cache && cacheKey && normalized.topics.length > 0) {
+      try {
+        await cache.put(
+          cacheKey,
+          new Response(JSON.stringify(responsePayload), {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Cache-Control': `public, max-age=${SUMMARY_CACHE_TTL_SECONDS}`,
+            },
+          }),
+        )
+      } catch {
+        // ignore cache write failures
+      }
+    }
+
+    return jsonResponse(responsePayload, 200)
+  } catch (err) {
+    return jsonResponse({
+      ok: false,
+      configured: true,
+      error: err instanceof Error ? err.message : 'Failed to generate AI summary.',
+    }, 502)
+  }
 }
 
 async function handleRefreshStatus(request, env, fetchImpl = fetch) {
@@ -196,6 +979,12 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
   }
   if (url.pathname === '/api/refresh') {
     return handleRefreshTrigger(request, url, env, fetchImpl)
+  }
+  if (url.pathname === '/api/ai-summary/status') {
+    return handleAISummaryStatus(request, env)
+  }
+  if (url.pathname === '/api/ai-summary') {
+    return handleAISummary(request, url, env, fetchImpl)
   }
 
   const pathname = url.pathname === '/' ? '/index.html' : url.pathname

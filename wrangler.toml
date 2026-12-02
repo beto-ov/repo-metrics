@@ -26,7 +26,14 @@ custom_domain = true
 
 # On-demand data refresh target (the GitHub token itself is stored as a
 # Cloudflare Worker secret via `npx wrangler secret put GITHUB_REFRESH_TOKEN`).
+# AI summaries use `OPENAI_API_KEY` (Worker secret) when configured and fall
+# back to the Cloudflare Workers AI binding below.
+[ai]
+binding = "AI"
+
 [vars]
 GITHUB_REFRESH_REPO = "beto-ov/repo-metrics"
 GITHUB_REFRESH_WORKFLOW = "refresh-cloudflare.yml"
 GITHUB_REFRESH_REF = "main"
+OPENAI_SUMMARY_MODEL = "gpt-6.1-terra"
+WORKERS_AI_SUMMARY_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"

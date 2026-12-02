@@ -11,6 +11,7 @@ import {
   YAxis,
 } from 'recharts'
 import { useFilters } from '../../context/FilterContext'
+import type { AISummaryInitialScope } from '../../types/aiSummary'
 import type {
   FilterState,
   ImpactCategory,
@@ -119,11 +120,13 @@ export function PeriodDetailModal({
   data,
   impactMode: initialImpactMode,
   onClose,
+  onOpenAISummary,
 }: {
   period: PeriodSelection
   data: MetricsData
   impactMode: ImpactMode
   onClose: () => void
+  onOpenAISummary?: (scope: AISummaryInitialScope) => void
 }) {
   const dashboard = useFilters()
   const dialogRef = useRef<HTMLDivElement>(null)
@@ -294,6 +297,24 @@ export function PeriodDetailModal({
               }}
             >
               Match dashboard
+            </button>
+          )}
+          {onOpenAISummary && hasActivity && (
+            <button
+              type="button"
+              className="period-ai-trigger"
+              onClick={() =>
+                onOpenAISummary({
+                  from: period.from,
+                  to: period.to,
+                  people: selectedPeople,
+                  repos: selectedRepos,
+                  preset: 'custom',
+                })
+              }
+            >
+              <span aria-hidden="true">✦</span>
+              AI summary
             </button>
           )}
           <button type="button" className="period-apply" onClick={applyToDashboard}>Apply period to dashboard</button>

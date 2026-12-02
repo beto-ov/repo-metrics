@@ -1,4 +1,5 @@
 export { ActivityTimeline } from './ActivityTimeline'
+export { AISummaryModal } from './AISummaryModal'
 export { ChangeHealth } from './ChangeHealth'
 export { ContributionHeatmap } from './ContributionHeatmap'
 export { PeriodDetailModal } from './PeriodDetailModal'

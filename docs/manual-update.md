@@ -142,3 +142,13 @@ Required one-time secrets for the live refresh button:
    - `CLOUDFLARE_ACCOUNT_ID` (optional; defaults to `12f9ed5042ad1708f481b3e36c36c5cb`).
 
 Note: GitHub Actions can only clone repositories with GitHub remotes (the 19 `onevisa-ai` repositories). Local-only repositories (`immi-scrapper` and `ov-agents`) require a local manual run via `python3 scripts/metrics.py` + `bash scripts/deploy-cloudflare.sh`.
+
+## On-demand AI Work Digest (`/api/ai-summary`)
+
+The FilterBar and Period Detail popup include an on-demand **AI summary** dialog that calls `POST /api/ai-summary` on `sites/worker.js` to synthesize high-level engineering topics (grouped by member or by topic, with one-level-down drilldown to deliverables and Git commits).
+
+Provider configuration on the Cloudflare Worker:
+
+1. **Primary (OpenAI):** set `OPENAI_API_KEY` as a Worker secret (`npx --yes wrangler@4 secret put OPENAI_API_KEY`). Model defaults to `OPENAI_SUMMARY_MODEL` in `wrangler.toml` (`gpt-6.1-terra`; can also be set to `gpt-6.2-sol` or `gpt-6-luna`).
+2. **Fallback (Cloudflare Workers AI):** `[ai] binding = "AI"` in `wrangler.toml` automatically serves requests if `OPENAI_API_KEY` is unset or OpenAI fails transiently (model `WORKERS_AI_SUMMARY_MODEL`).
+3. **Local dev:** export `OPENAI_API_KEY` before running `npm --prefix dashboard run dev`; the Vite dev middleware routes `/api/ai-summary` through `sites/worker.js` against `dashboard/public/*.json`.
