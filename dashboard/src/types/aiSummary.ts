@@ -4,6 +4,8 @@ export type TopicCategory = 'feature' | 'fix' | 'infrastructure' | 'quality' | '
 
 export type AISummaryViewMode = 'by_member' | 'by_topic'
 
+export type AISummaryEffortScope = 'member' | 'all'
+
 export interface AISummaryCommit {
   sha: string
   date: string
@@ -16,6 +18,7 @@ export interface AISummaryCommit {
   updated_lines: number
   lines_deleted: number
   changed_lines: number
+  points?: number
 }
 
 export interface AISummaryDetail {
@@ -24,6 +27,7 @@ export interface AISummaryDetail {
   person: string | null
   repos: string[]
   commit_count: number
+  points?: number
   commits: AISummaryCommit[]
 }
 
@@ -31,6 +35,7 @@ export interface AISummaryTopicContributor {
   person: string
   role: string
   commit_count: number
+  points?: number
   repos: string[]
 }
 
@@ -43,6 +48,7 @@ export interface AISummaryTopic {
   repos: string[]
   commit_count: number
   changed_lines: number
+  points?: number
   details: AISummaryDetail[]
   commits: AISummaryCommit[]
 }
@@ -52,6 +58,8 @@ export interface AISummaryPersonStat {
   name: string
   total_commits: number
   signal_commits: number
+  total_points?: number
+  signal_points?: number
   repos: string[]
 }
 
@@ -73,6 +81,8 @@ export interface AISummaryResponse {
   scope: AISummaryScope
   stats: {
     total_commits: number
+    total_points?: number
+    signal_points?: number
     filtered_noise: number
     unique_items: number
     analyzed_items: number

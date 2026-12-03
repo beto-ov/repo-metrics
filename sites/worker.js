@@ -158,6 +158,15 @@ function commitEngineeringLines(commit) {
   return typeof eng === 'number' && Number.isFinite(eng) ? eng : Number(commit?.changed_lines ?? 0)
 }
 
+// Mirrors dashboard/src/utils/contributions.ts: 1 point per commit + sqrt(engineering changed lines).
+function commitContributionPoints(commit) {
+  return 1 + Math.sqrt(Math.max(0, commitEngineeringLines(commit)))
+}
+
+function roundPoints(value) {
+  return Math.round(Math.max(0, Number(value) || 0) * 10) / 10
+}
+
 function commitPriorityScore(item) {
   const typeWeight = item.type === 'feature'
     ? 40
@@ -205,11 +214,18 @@ export function prepareCommitsForSummary(commitLog, summaryMeta, options) {
   const peopleStats = []
   const compactedByPerson = new Map()
   let filteredNoiseCount = 0
+  let totalPointsRaw = 0
+  let signalPointsRaw = 0
 
   for (const [personId, personCommits] of byPersonRaw.entries()) {
     const primary = personCommits.filter(c => !c.merge && !isLedgerBookkeeping(c))
     const chosen = primary.length > 0 ? primary : personCommits
     filteredNoiseCount += personCommits.length - chosen.length
+
+    const personTotalPoints = personCommits.reduce((sum, c) => sum + commitContributionPoints(c), 0)
+    const personSignalPoints = chosen.reduce((sum, c) => sum + commitContributionPoints(c), 0)
+    totalPointsRaw += personTotalPoints
+    signalPointsRaw += personSignalPoints
 
     const repoSet = new Set(personCommits.map(c => c.repo))
     peopleStats.push({
@@ -217,6 +233,8 @@ export function prepareCommitsForSummary(commitLog, summaryMeta, options) {
       name: personNameById.get(personId) ?? personId,
       total_commits: personCommits.length,
       signal_commits: chosen.length,
+      total_points: roundPoints(personTotalPoints),
+      signal_points: roundPoints(personSignalPoints),
       repos: [...repoSet],
     })
 
@@ -227,9 +245,11 @@ export function prepareCommitsForSummary(commitLog, summaryMeta, options) {
       const key = `${commit.repo}::${normalizeSubjectKey(commit.subject)}`
       const existing = dedup.get(key)
       const engLines = commitEngineeringLines(commit)
+      const pts = commitContributionPoints(commit)
       if (existing) {
         existing.commits.push(commit)
         existing.changed_lines += engLines
+        existing.points += pts
         if (commit.date > existing.latest_date) existing.latest_date = commit.date
         if (commit.date < existing.earliest_date) existing.earliest_date = commit.date
       } else {
@@ -241,6 +261,7 @@ export function prepareCommitsForSummary(commitLog, summaryMeta, options) {
           earliest_date: commit.date,
           latest_date: commit.date,
           changed_lines: engLines,
+          points: pts,
           commits: [commit],
         })
       }
@@ -248,12 +269,12 @@ export function prepareCommitsForSummary(commitLog, summaryMeta, options) {
 
     const items = [...dedup.values()].sort((a, b) => {
       if (b.latest_date !== a.latest_date) return b.latest_date.localeCompare(a.latest_date)
-      return b.changed_lines - a.changed_lines
+      return b.points - a.points
     })
     compactedByPerson.set(personId, items)
   }
 
-  peopleStats.sort((a, b) => b.total_commits - a.total_commits)
+  peopleStats.sort((a, b) => b.total_points - a.total_points || b.total_commits - a.total_commits)
 
   const totalUniqueItems = [...compactedByPerson.values()].reduce((sum, items) => sum + items.length, 0)
   const selectedItems = []
@@ -334,6 +355,8 @@ export function prepareCommitsForSummary(commitLog, summaryMeta, options) {
 
   return {
     totalCommits: matched.length,
+    totalPoints: roundPoints(totalPointsRaw),
+    signalPoints: roundPoints(signalPointsRaw),
     filteredNoiseCount,
     uniqueItemCount: totalUniqueItems,
     promptItemCount: indexedItems.length,
@@ -357,7 +380,7 @@ function buildSummaryMessages(prepared, { from, to }) {
     '4. Topic titles must be 3 to 6 words in crisp product/engineering language (never raw commit prefixes like "feat(foo):").',
     '5. Topic summaries must be 1 short sentence (max 20 words).',
     '6. For each topic, include `contributors`: every person who contributed to that topic with a short 5–12 word `role` describing their specific part.',
-    '7. For each topic, include `details` (the "one level down" breakdown): 1 to 5 concise deliverables (6–15 words each), each attributed to one `person` ID, the relevant `repos`, and the exact `commit_ids` (e.g. ["c1","c4"]) supporting it.',
+    '7. For each topic, include `details` (the "one level down" breakdown): 1 to 5 concise deliverables (6–15 words each), each attributed to one `person` ID, the relevant `repos`, and the exact `commit_ids` (e.g. ["c1","c4"]) supporting it. Map every relevant commit_id to its matching detail and avoid assigning the same commit_id to multiple topics so contribution-point effort shares stay accurate.',
     '8. Only use `person` IDs, `repo` IDs, and `commit_ids` present in the input. Never invent IDs, tickets, or facts.',
     '9. `category` must be one of: "feature", "fix", "infrastructure", "quality", "ops".',
     '10. Respond ONLY with a single valid JSON object matching this exact structure:',
@@ -383,11 +406,12 @@ function buildSummaryMessages(prepared, { from, to }) {
     const items = itemsByPerson.get(stat.id) ?? []
     if (items.length === 0) continue
     lines.push('')
-    lines.push(`## ${stat.id} (${stat.name}) — ${stat.total_commits} commits`)
+    lines.push(`## ${stat.id} (${stat.name}) — ${stat.total_commits} commits, ${Math.round(stat.total_points)} pts`)
     for (const item of items) {
       const repeats = item.commits.length > 1 ? ` x${item.commits.length}` : ''
+      const ptStr = ` ${Math.max(1, Math.round(item.points))}pt`
       const lineStr = item.changed_lines > 0 ? ` ~${item.changed_lines}L` : ''
-      lines.push(`${item.id} | ${item.latest_date} | ${item.repo} | ${item.type}${lineStr}${repeats} | ${item.subject}`)
+      lines.push(`${item.id} | ${item.latest_date} | ${item.repo} | ${item.type}${ptStr}${lineStr}${repeats} | ${item.subject}`)
     }
   }
 
@@ -436,6 +460,7 @@ function serializeCommitForClient(commit) {
     updated_lines: commit.updated_lines ?? 0,
     lines_deleted: commit.lines_deleted ?? 0,
     changed_lines: commitEngineeringLines(commit),
+    points: roundPoints(commitContributionPoints(commit)),
   }
 }
 
@@ -502,15 +527,20 @@ export function normalizeSummaryOutput(parsed, prepared) {
 
       if (person) topicPeopleFromCommits.add(person)
 
+      const detailPoints = detailCommits.reduce((sum, c) => sum + commitContributionPoints(c), 0)
+
       details.push({
         id: `topic-${i + 1}-detail-${j + 1}`,
         label,
         person,
         repos: [...detailRepoSet],
         commit_count: detailCommits.length,
+        points: roundPoints(detailPoints),
         commits: detailCommits.map(serializeCommitForClient),
       })
     }
+
+    details.sort((a, b) => b.points - a.points || b.commit_count - a.commit_count)
 
     const contributorRoleById = new Map()
     const rawContributors = Array.isArray(raw.contributors) ? raw.contributors : []
@@ -532,9 +562,11 @@ export function normalizeSummaryOutput(parsed, prepared) {
       .sort((a, b) => String(b.timestamp || b.date).localeCompare(String(a.timestamp || a.date)))
 
     const commitCountByPerson = new Map()
+    const pointsByPerson = new Map()
     const reposByPerson = new Map()
     for (const commit of topicCommits) {
       commitCountByPerson.set(commit.person, (commitCountByPerson.get(commit.person) ?? 0) + 1)
+      pointsByPerson.set(commit.person, (pointsByPerson.get(commit.person) ?? 0) + commitContributionPoints(commit))
       const set = reposByPerson.get(commit.person) ?? new Set()
       set.add(commit.repo)
       reposByPerson.set(commit.person, set)
@@ -545,13 +577,15 @@ export function normalizeSummaryOutput(parsed, prepared) {
         person,
         role: role || summary,
         commit_count: commitCountByPerson.get(person) ?? 0,
+        points: roundPoints(pointsByPerson.get(person) ?? 0),
         repos: [...(reposByPerson.get(person) ?? [])],
       }))
-      .sort((a, b) => b.commit_count - a.commit_count)
+      .sort((a, b) => b.points - a.points || b.commit_count - a.commit_count)
 
     if (contributors.length === 0) continue
 
     const changedLines = topicCommits.reduce((sum, c) => sum + commitEngineeringLines(c), 0)
+    const topicPoints = topicCommits.reduce((sum, c) => sum + commitContributionPoints(c), 0)
 
     topics.push({
       id: `topic-${i + 1}`,
@@ -562,12 +596,13 @@ export function normalizeSummaryOutput(parsed, prepared) {
       repos: [...topicRepos],
       commit_count: topicCommits.length,
       changed_lines: changedLines,
+      points: roundPoints(topicPoints),
       details,
       commits: topicCommits.map(serializeCommitForClient),
     })
   }
 
-  topics.sort((a, b) => b.commit_count - a.commit_count || b.changed_lines - a.changed_lines)
+  topics.sort((a, b) => b.points - a.points || b.commit_count - a.commit_count || b.changed_lines - a.changed_lines)
 
   const headline = String(parsed?.headline ?? '').trim()
     || (topics.length > 0
@@ -687,7 +722,7 @@ async function loadStaticAssetsForSummary(request, env) {
 
 function buildSummaryCacheKey(url, generatedAt, { from, to, people, repos, includeAutomation }) {
   const cacheUrl = new URL('/__cache/ai-summary', url.origin)
-  cacheUrl.searchParams.set('v', '1')
+  cacheUrl.searchParams.set('v', '2')
   cacheUrl.searchParams.set('gen', String(generatedAt || ''))
   cacheUrl.searchParams.set('from', from)
   cacheUrl.searchParams.set('to', to)
@@ -806,6 +841,8 @@ async function handleAISummary(request, url, env, fetchImpl = fetch) {
       scope: { from, to, people, repos, includeAutomation },
       stats: {
         total_commits: 0,
+        total_points: 0,
+        signal_points: 0,
         filtered_noise: 0,
         unique_items: 0,
         analyzed_items: 0,
@@ -832,6 +869,8 @@ async function handleAISummary(request, url, env, fetchImpl = fetch) {
       scope: { from, to, people, repos, includeAutomation },
       stats: {
         total_commits: prepared.totalCommits,
+        total_points: prepared.totalPoints,
+        signal_points: prepared.signalPoints,
         filtered_noise: prepared.filteredNoiseCount,
         unique_items: prepared.uniqueItemCount,
         analyzed_items: prepared.promptItemCount,

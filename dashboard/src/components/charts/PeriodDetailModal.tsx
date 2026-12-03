@@ -35,6 +35,11 @@ import {
 import { daysBetween, parseISODate } from '../../utils/dateUtils'
 import { formatCompact, formatDate, formatNumber } from '../../utils/formatters'
 import { getChurnAnomaly } from '../../utils/impact'
+import {
+  buildDailyContributionsByMember,
+  type DailyContributionStackRow,
+  type StackSeries,
+} from '../../utils/timeline'
 import { AUTHOR_LOCAL, getTimezoneOption } from '../../utils/timezones'
 import { PersonSelector } from '../filters/PersonSelector'
 import { RepoSelector } from '../filters/RepoSelector'
@@ -115,6 +120,54 @@ function periodTitle(period: PeriodSelection): string {
   return `${from} – ${formatDate(period.to, { month: 'short', day: 'numeric', year: 'numeric' })}`
 }
 
+type PeriodTrendGrouping = 'all' | 'members'
+
+interface PeriodTrendTooltipProps {
+  active?: boolean
+  payload?: { payload?: DailyContributionStackRow }[]
+  grouping: PeriodTrendGrouping
+  series: StackSeries[]
+}
+
+function PeriodTrendTooltip({ active, payload, grouping, series }: PeriodTrendTooltipProps) {
+  const row = active ? payload?.[0]?.payload : undefined
+  if (!row) return null
+
+  const memberBreakdown = grouping === 'members'
+    ? series
+      .map(item => ({ ...item, value: row.memberValues[item.id] ?? 0 }))
+      .filter(item => item.value > 0)
+      .sort((left, right) => right.value - left.value)
+    : []
+
+  return (
+    <div className="timeline-tooltip">
+      <div className="timeline-tooltip-head">
+        <strong>{formatDate(row.date, { weekday: 'short', month: 'short', day: 'numeric' })}</strong>
+        <span>
+          {formatContributions(row.contributions)} pts · {formatNumber(row.commits)} {row.commits === 1 ? 'commit' : 'commits'}
+        </span>
+      </div>
+
+      {grouping === 'members' && memberBreakdown.length > 0 && (
+        <ul className="timeline-tooltip-list">
+          {memberBreakdown.map(item => {
+            const share = row.contributions > 0 ? (item.value / row.contributions) * 100 : 0
+            return (
+              <li key={item.id}>
+                <i style={{ background: item.color }} />
+                <span>{item.name}</span>
+                <strong>{formatContributions(item.value)}</strong>
+                <small>{share.toFixed(0)}%</small>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </div>
+  )
+}
+
 export function PeriodDetailModal({
   period,
   data,
@@ -139,6 +192,7 @@ export function PeriodDetailModal({
   const [impactMode, setImpactMode] = useState<ImpactMode>(initialImpactMode)
   const [visibleCommits, setVisibleCommits] = useState(COMMIT_PAGE_SIZE)
   const [timezone, setTimezone] = useState(AUTHOR_LOCAL)
+  const [trendGrouping, setTrendGrouping] = useState<PeriodTrendGrouping>('all')
 
   // Narrowing the scope restarts the commit timeline at the first page.
   function changeRepos(values: string[]) {
@@ -176,6 +230,7 @@ export function PeriodDetailModal({
     const totals = emptyActivityMetrics()
     for (const row of rows) addMetrics(totals, row)
     const daily = fillDailyRange(getDailyMetrics(rows), filters.dateRange.from, filters.dateRange.to)
+    const dailyByMember = buildDailyContributionsByMember(rows, data, filters.dateRange.from, filters.dateRange.to)
     const hourly = getHourlyData(commits, timezone)
     const activeHours = hourly.filter(item => item.commits > 0).length
     const peakHour = [...hourly].sort((left, right) => right.commits - left.commits)[0]
@@ -186,6 +241,7 @@ export function PeriodDetailModal({
       events: groupTimelineEvents(commits),
       totals,
       daily,
+      dailyByMember,
       repositories: getRepoTotals(rows, data),
       contributors: getContributorTotals(rows, data),
       hourly,
@@ -361,15 +417,62 @@ export function PeriodDetailModal({
                   <div>
                     <span>PERIOD TREND</span>
                     <h3 id="period-trend-title">How the period unfolded</h3>
-                    <p>Bars show contribution points per day; the line shows commits.</p>
+                    <p>
+                      {trendGrouping === 'members'
+                        ? 'Stacked bars show contribution points per day by member; the line shows total commits.'
+                        : 'Bars show contribution points per day; the line shows commits.'}
+                    </p>
                   </div>
-                  <div className="day-timeline-legend" aria-label="Trend legend">
-                    <span><i className="legend-lines" />Contributions</span>
-                    <span><i className="legend-commits" />Commits</span>
+                  <div className="period-trend-controls">
+                    <div className="metric-switcher" role="group" aria-label="Period contributions grouping">
+                      <button
+                        type="button"
+                        aria-pressed={trendGrouping === 'all'}
+                        className={trendGrouping === 'all' ? 'active' : ''}
+                        onClick={() => setTrendGrouping('all')}
+                      >
+                        All
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={trendGrouping === 'members'}
+                        className={trendGrouping === 'members' ? 'active' : ''}
+                        onClick={() => setTrendGrouping('members')}
+                      >
+                        By member
+                      </button>
+                    </div>
+                    <div className="day-timeline-legend" aria-label="Trend legend">
+                      {trendGrouping === 'all' && <span><i className="legend-lines" />Contributions</span>}
+                      <span>
+                        <i className={trendGrouping === 'members' ? 'legend-trend' : 'legend-commits'} />
+                        Commits
+                      </span>
+                    </div>
                   </div>
                 </div>
+                {trendGrouping === 'members' && details.dailyByMember.series.length > 0 && (
+                  <div className="comparison-legend period-member-legend" aria-label="Contributing members">
+                    {details.dailyByMember.series.map(item => {
+                      const share = details.dailyByMember.totalContributions > 0
+                        ? Math.round((item.total / details.dailyByMember.totalContributions) * 100)
+                        : 0
+                      return (
+                        <span key={item.id} title={`${item.name}: ${formatContributions(item.total)} pts (${share}%)`}>
+                          <i style={{ background: item.color }} />
+                          <b>{item.name}</b>
+                          <small>{formatContributions(item.total)} pts · {share}%</small>
+                        </span>
+                      )
+                    })}
+                  </div>
+                )}
                 <ResponsiveContainer width="100%" height={260}>
-                  <ComposedChart data={details.daily} margin={{ top: 12, right: 6, left: -24, bottom: 0 }} accessibilityLayer>
+                  <ComposedChart
+                    data={details.dailyByMember.days}
+                    margin={{ top: 12, right: 6, left: -24, bottom: 0 }}
+                    accessibilityLayer
+                  >
                     <CartesianGrid vertical={false} stroke="var(--chart-grid)" />
                     <XAxis
                       dataKey="date"
@@ -382,12 +485,51 @@ export function PeriodDetailModal({
                     <YAxis yAxisId="points" tickFormatter={value => formatContributions(Number(value))} tick={{ fontSize: 9, fill: 'var(--text-muted)' }} axisLine={false} tickLine={false} />
                     <YAxis yAxisId="commits" orientation="right" allowDecimals={false} tick={{ fontSize: 9, fill: 'var(--text-muted)' }} axisLine={false} tickLine={false} />
                     <Tooltip
-                      contentStyle={tooltipStyle}
-                      labelFormatter={value => formatDate(String(value), { weekday: 'short', month: 'short', day: 'numeric' })}
-                      formatter={(value, name) => [name === 'Contributions' ? formatContributions(Number(value ?? 0)) : formatNumber(Number(value ?? 0)), String(name)]}
+                      cursor={{ fill: 'var(--surface-soft)' }}
+                      content={
+                        <PeriodTrendTooltip
+                          grouping={trendGrouping}
+                          series={details.dailyByMember.series}
+                        />
+                      }
                     />
-                    <Bar yAxisId="points" dataKey="contributions" name="Contributions" fill="var(--updated)" radius={[3, 3, 0, 0]} maxBarSize={26} />
-                    <Line yAxisId="commits" type="monotone" dataKey="commits" name="Commits" stroke="var(--accent)" strokeWidth={2.2} dot={false} activeDot={{ r: 3 }} />
+                    {trendGrouping === 'members' ? (
+                      details.dailyByMember.series.map(item => (
+                        <Bar
+                          key={item.id}
+                          yAxisId="points"
+                          dataKey={item.dataKey}
+                          name={item.name}
+                          stackId="contributions"
+                          fill={item.color}
+                          radius={details.dailyByMember.series.length === 1 ? [3, 3, 0, 0] : [0, 0, 0, 0]}
+                          maxBarSize={26}
+                          isAnimationActive={false}
+                        />
+                      ))
+                    ) : (
+                      <Bar
+                        yAxisId="points"
+                        dataKey="contributions"
+                        name="Contributions"
+                        fill="var(--updated)"
+                        radius={[3, 3, 0, 0]}
+                        maxBarSize={26}
+                        isAnimationActive={false}
+                      />
+                    )}
+                    <Line
+                      yAxisId="commits"
+                      type="monotone"
+                      dataKey="commits"
+                      name="Commits"
+                      stroke={trendGrouping === 'members' ? 'var(--text)' : 'var(--accent)'}
+                      strokeOpacity={trendGrouping === 'members' ? 0.78 : 1}
+                      strokeWidth={2.2}
+                      dot={false}
+                      activeDot={{ r: 3 }}
+                      isAnimationActive={false}
+                    />
                   </ComposedChart>
                 </ResponsiveContainer>
               </section>

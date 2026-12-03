@@ -5,7 +5,13 @@ import { commitContribution, formatContributions } from './contributions'
 import { getFilteredActivity, getSummaryStats } from './dataTransformers'
 import { addMonths, endOfMonth, parseISODate, startOfMonth, toMonthKey } from './dateUtils'
 import { isPullRequestCommit } from './pullRequests'
-import { buildPeriodKeys, buildTimeline, buildWorkMix, periodSelectionForBucket } from './timeline'
+import {
+  buildDailyContributionsByMember,
+  buildPeriodKeys,
+  buildTimeline,
+  buildWorkMix,
+  periodSelectionForBucket,
+} from './timeline'
 
 function makeImpact(additions: number, deletions: number) {
   const updated = Math.min(additions, deletions)
@@ -225,6 +231,35 @@ describe('ActivityTimeline bucketing and rolling average', () => {
     expect(byRepo.total).toBe(12)
     expect(byRepo.buckets).toHaveLength(1)
     expect(byRepo.series.map(s => s.id)).toEqual(['ov-admin', 'ov-cms'])
+  })
+
+  it('builds daily contributions stacked by member while preserving idle days', () => {
+    const rawRows = [
+      makeRawRow({ date: '2026-11-01', repo: 'ov-admin', person: 'beto', commits: 4, contributions_engineering: 40 }),
+      makeRawRow({ date: '2026-11-01', repo: 'ov-cms', person: 'enrico', commits: 2, contributions_engineering: 15 }),
+      makeRawRow({ date: '2026-11-03', repo: 'ov-admin', person: 'beto', commits: 6, contributions_engineering: 60 }),
+    ]
+    const data = makeMetricsData(rawRows)
+    const range = { from: parseISODate('2026-11-01'), to: parseISODate('2026-11-03') }
+    const activity = getFilteredActivity(data, {
+      selectedRepos: [],
+      selectedPeople: [],
+      dateRange: range,
+      impactMode: 'engineering',
+    })
+
+    const stacked = buildDailyContributionsByMember(activity, data, range.from, range.to)
+    expect(stacked.totalContributions).toBe(115)
+    expect(stacked.series.map(s => s.id)).toEqual(['beto', 'enrico'])
+    expect(stacked.series.map(s => s.total)).toEqual([100, 15])
+    expect(stacked.days).toHaveLength(3)
+    expect(stacked.days[0].contributions).toBe(55)
+    expect(stacked.days[0].member_beto).toBe(40)
+    expect(stacked.days[0].member_enrico).toBe(15)
+    expect(stacked.days[1].contributions).toBe(0)
+    expect(stacked.days[1].member_beto).toBe(0)
+    expect(stacked.days[2].contributions).toBe(60)
+    expect(stacked.days[2].member_beto).toBe(60)
   })
 })
 

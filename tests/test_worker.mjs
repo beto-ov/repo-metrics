@@ -423,6 +423,24 @@ test('POST /api/ai-summary synthesizes topics via OpenAI, deduplicates commits, 
     studioTopic.commits.map(c => c.sha).sort(),
     ['aaaa111111111111111111111111111111111111', 'aaaa222222222222222222222222222222222222'],
   )
+
+  // Contribution points are computed with 1 + sqrt(engineering changed_lines) across stats, people, topics, contributors, details, and commits
+  const betoExpectedPts = Math.round(((1 + Math.sqrt(460)) + (1 + Math.sqrt(40))) * 10) / 10
+  const enricoSignalExpectedPts = Math.round((1 + Math.sqrt(265)) * 10) / 10
+  const enricoLedgerPts = 1 + Math.sqrt(5)
+  const totalExpectedPts = Math.round(((1 + Math.sqrt(460)) + (1 + Math.sqrt(40)) + (1 + Math.sqrt(265)) + enricoLedgerPts) * 10) / 10
+  assert.equal(studioTopic.points, betoExpectedPts)
+  assert.equal(studioTopic.contributors[0].points, betoExpectedPts)
+  assert.equal(studioTopic.details[0].points, betoExpectedPts)
+  assert.equal(payload.stats.total_points, totalExpectedPts)
+  assert.equal(payload.stats.signal_points, Math.round((betoExpectedPts + enricoSignalExpectedPts) * 10) / 10)
+  const betoStat = payload.stats.people.find(p => p.id === 'beto')
+  assert.equal(betoStat.total_points, betoExpectedPts)
+  assert.equal(betoStat.signal_points, betoExpectedPts)
+  assert.equal(payload.topics[0].title, 'Template Studio Change Inbox')
+  assert.ok(studioTopic.commits.every(c => typeof c.points === 'number' && c.points > 0))
+  assert.match(capturedOpenAIBody.messages[1].content, /\d+pt/)
+
   assert.equal(capturedOpenAIBody.model, 'gpt-6.1-terra')
   assert.equal(capturedOpenAIBody.max_completion_tokens, 5000)
   assert.equal(capturedOpenAIBody.reasoning_effort, 'low')
@@ -484,5 +502,6 @@ test('POST /api/ai-summary skips LLM call when no commits match range', async ()
   assert.equal(called, false)
   const payload = await res.json()
   assert.equal(payload.stats.total_commits, 0)
+  assert.equal(payload.stats.total_points, 0)
   assert.deepEqual(payload.topics, [])
 })

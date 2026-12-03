@@ -307,6 +307,8 @@ main { max-width: 1480px; margin: 0 auto; padding: 42px 32px 48px; }
 .day-timeline-legend { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; color: var(--text-muted); font-size: 8px; }
 .day-timeline-legend span { display: inline-flex; align-items: center; gap: 5px; }
 .day-timeline-legend i { width: 8px; height: 8px; border-radius: 3px; }
+.period-trend-controls { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 10px 12px; }
+.period-member-legend { margin: 12px 0 2px; min-height: auto; }
 .legend-commits { background: var(--accent); }
 .legend-lines { background: var(--updated); }
 .day-timeline-summary { display: flex; gap: 16px; margin: 13px 0 -2px; color: var(--text-muted); font-size: 8px; }
@@ -613,6 +615,8 @@ a.footer-refresh-status:hover { text-decoration: underline; }
   .day-anomaly-banner { flex-direction: column; }
   .day-category-breakdown { grid-template-columns: 1fr; }
   .day-section-heading { flex-direction: column; gap: 10px; }
+  .period-trend-controls { width: 100%; justify-content: flex-start; }
+  .period-trend-controls .metric-switcher { width: auto; }
   .day-detail-grid { grid-template-columns: 1fr; }
   .day-commit-row { grid-template-columns: 38px minmax(0, 1fr) 62px; gap: 8px; }
   .day-commit-tags { grid-column: 2 / -1; grid-row: 2; justify-content: flex-start; }
@@ -1083,7 +1087,7 @@ a.footer-refresh-status:hover { text-decoration: underline; }
   border-color: var(--accent);
   background: var(--accent-soft);
 }
-.ai-preview-chip i {
+.ai-preview-chip .ai-preview-dot {
   width: 8px;
   height: 8px;
   border-radius: 50%;
@@ -1093,7 +1097,7 @@ a.footer-refresh-status:hover { text-decoration: underline; }
   color: var(--text);
   font-weight: 700;
 }
-.ai-preview-chip span {
+.ai-preview-chip > span:not(.ai-effort-indicator) {
   color: var(--text-muted);
   font-size: 10px;
 }
@@ -1153,6 +1157,11 @@ a.footer-refresh-status:hover { text-decoration: underline; }
   font-size: 9px;
   font-weight: 700;
 }
+.ai-meta-pills span.is-accent {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent);
+}
 .ai-meta-pills span.is-warn {
   border-color: color-mix(in srgb, var(--updated) 50%, var(--border));
   color: var(--updated);
@@ -1171,6 +1180,126 @@ a.footer-refresh-status:hover { text-decoration: underline; }
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px;
+}
+.ai-effort-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 640;
+}
+.ai-effort-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 3px 3px 10px;
+  border-radius: 11px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.ai-effort-control-label {
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 680;
+  white-space: nowrap;
+}
+.ai-effort-switcher {
+  border: 0;
+  border-radius: 8px;
+  padding: 2px;
+}
+.ai-effort-switcher button {
+  padding: 5px 8px;
+  font-size: 9.5px;
+}
+.ai-effort-legend-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.ai-effort-legend-dots i {
+  display: block;
+  border-radius: 50%;
+  border: 1.5px solid transparent;
+}
+.ai-effort-legend-dots i.is-sm {
+  width: 5px;
+  height: 5px;
+  background: color-mix(in srgb, var(--accent) 26%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.ai-effort-legend-dots i.is-md {
+  width: 9px;
+  height: 9px;
+  background: color-mix(in srgb, var(--accent) 46%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 72%, transparent);
+}
+.ai-effort-legend-dots i.is-lg {
+  width: 13px;
+  height: 13px;
+  background: color-mix(in srgb, var(--accent) 68%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 90%, transparent);
+}
+
+.ai-effort-indicator {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+.ai-effort-indicator.is-stacked {
+  flex-direction: column;
+  gap: 3px;
+  min-width: 34px;
+}
+.ai-effort-indicator.is-stacked.is-lg {
+  width: 42px;
+  padding-top: 1px;
+}
+.ai-effort-indicator.is-stacked.is-sm {
+  width: 34px;
+  padding-top: 2px;
+}
+.ai-effort-indicator.is-inline {
+  flex-direction: row;
+  gap: 5px;
+}
+.ai-effort-slot {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+}
+.ai-effort-circle {
+  display: block;
+  border-radius: 50%;
+  border-width: 1.5px;
+  border-style: solid;
+  transition: transform 140ms ease;
+}
+.ai-topic-trigger:hover .ai-effort-circle {
+  transform: scale(1.06);
+}
+.ai-effort-pct {
+  color: var(--text-soft);
+  font-size: 9.5px;
+  font-weight: 760;
+  line-height: 1;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ai-effort-indicator.is-stacked.is-sm .ai-effort-pct {
+  font-size: 8.5px;
+  color: var(--text-muted);
+}
+.ai-effort-indicator.is-empty .ai-effort-pct {
+  color: var(--text-muted);
+  font-weight: 600;
 }
 .ai-toolbar-actions {
   display: flex;
@@ -1216,13 +1345,29 @@ a.footer-refresh-status:hover { text-decoration: underline; }
   font-size: 14px;
   font-weight: 740;
 }
+.ai-member-share-pill {
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-soft);
+  font-size: 10px;
+  font-weight: 760;
+  font-variant-numeric: tabular-nums;
+}
 .ai-member-stats {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   color: var(--text-muted);
   font-size: 10px;
   font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.ai-member-pts {
+  color: var(--text-soft);
+  font-weight: 740;
 }
 .ai-member-stats i {
   font-style: normal;
@@ -1255,7 +1400,7 @@ a.footer-refresh-status:hover { text-decoration: underline; }
 .ai-topic-trigger {
   width: 100%;
   display: grid;
-  grid-template-columns: 66px minmax(0, 1fr) auto;
+  grid-template-columns: 42px 66px minmax(0, 1fr) auto;
   align-items: start;
   gap: 12px;
   padding: 13px 16px;
@@ -1378,10 +1523,22 @@ a.footer-refresh-status:hover { text-decoration: underline; }
   white-space: nowrap;
 }
 .ai-topic-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   color: var(--text-muted);
   font-size: 10px;
-  font-weight: 680;
+  font-weight: 660;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.ai-topic-count i {
+  font-style: normal;
+  opacity: 0.55;
+}
+.ai-topic-pts {
+  color: var(--text-soft);
+  font-weight: 750;
 }
 .ai-topic-chevron {
   color: var(--text-muted);
@@ -1407,8 +1564,9 @@ a.footer-refresh-status:hover { text-decoration: underline; }
 }
 .ai-contributor-role-row {
   display: flex;
-  align-items: baseline;
-  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   font-size: 11px;
 }
 .ai-contributor-role-row p {
@@ -1504,89 +1662,10 @@ a.footer-refresh-status:hover { text-decoration: underline; }
   color: var(--text-muted);
   font-size: 9px;
 }
-
-.ai-drilldown-commits ul {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--surface);
-  overflow: hidden;
-}
-.ai-drilldown-commits li {
-  display: grid;
-  grid-template-columns: 52px minmax(0, 1fr) auto;
-  align-items: start;
-  gap: 10px;
-  padding: 8px 11px;
-  border-bottom: 1px solid var(--border);
-  font-size: 10.5px;
-}
-.ai-drilldown-commits li:last-child {
-  border-bottom: 0;
-}
-.ai-drilldown-commits time {
-  color: var(--text-muted);
-  font-size: 9.5px;
-  font-weight: 680;
-  padding-top: 1px;
-}
-.ai-commit-body {
-  min-width: 0;
-}
-.ai-commit-body strong {
-  display: block;
-  font-size: 11px;
-  font-weight: 620;
-  color: var(--text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.ai-commit-meta {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
-  margin-top: 2px;
-  color: var(--text-muted);
-  font-size: 9.5px;
-}
-.ai-commit-meta i {
-  font-style: normal;
-  opacity: 0.5;
-}
-.ai-commit-meta a {
-  color: var(--accent);
-  text-decoration: none;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-.ai-commit-meta a:hover {
-  text-decoration: underline;
-}
-.ai-commit-lines {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 9.5px;
-  font-weight: 700;
-  white-space: nowrap;
-}
-.ai-show-more-commits {
-  margin-top: 6px;
-  padding: 6px 10px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface);
+.ai-detail-bullet-tags .ai-detail-pts {
   color: var(--text-soft);
-  cursor: pointer;
-  font-size: 10px;
-  font-weight: 680;
-}
-.ai-show-more-commits:hover {
-  border-color: var(--accent);
-  color: var(--accent);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
 @media (max-width: 900px) {
@@ -1597,10 +1676,10 @@ a.footer-refresh-status:hover { text-decoration: underline; }
     margin-left: 0;
   }
   .ai-topic-trigger {
-    grid-template-columns: 58px minmax(0, 1fr);
+    grid-template-columns: 40px 58px minmax(0, 1fr);
   }
   .ai-topic-right {
-    grid-column: 2;
+    grid-column: 2 / -1;
     justify-content: space-between;
   }
   .ai-topic-repos {
@@ -1626,14 +1705,15 @@ a.footer-refresh-status:hover { text-decoration: underline; }
     flex-direction: column;
     align-items: flex-start;
   }
+  .ai-effort-control {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .ai-effort-switcher {
+    width: auto;
+  }
   .ai-topic-drilldown {
     padding: 11px 12px;
-  }
-  .ai-drilldown-commits li {
-    grid-template-columns: 44px minmax(0, 1fr);
-  }
-  .ai-commit-lines {
-    grid-column: 2;
   }
 }
 

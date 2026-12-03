@@ -54,6 +54,20 @@ export interface MixBucket {
   [key: string]: string | number | Record<CommitType, number>
 }
 
+export interface DailyContributionStackRow {
+  date: string
+  contributions: number
+  commits: number
+  memberValues: Record<string, number>
+  [key: string]: string | number | Record<string, number>
+}
+
+export interface DailyContributionsByMember {
+  days: DailyContributionStackRow[]
+  series: StackSeries[]
+  totalContributions: number
+}
+
 const MAX_STACK_GROUPS = 10
 const OTHER_ID = '__other__'
 const OTHER_COLOR = '#94a3b8'
@@ -323,4 +337,97 @@ export function buildWorkMix(rows: ActivityRow[], range: DateRange, granularity:
 
   const grandTotal = COMMIT_TYPES.reduce((sum, type) => sum + overall[type], 0)
   return { buckets, overall, grandTotal }
+}
+
+export function buildDailyContributionsByMember(
+  rows: ActivityRow[],
+  data: MetricsData,
+  from: Date,
+  to: Date,
+): DailyContributionsByMember {
+  const dayKeys = buildPeriodKeys({ from, to }, 'day')
+  const dayTotals = new Map<string, { contributions: number; commits: number }>()
+  const memberByDay = new Map<string, Map<string, number>>()
+  const memberTotals = new Map<string, number>()
+
+  for (const row of rows) {
+    const totals = dayTotals.get(row.date) ?? { contributions: 0, commits: 0 }
+    totals.contributions += row.contributions
+    totals.commits += row.commits
+    dayTotals.set(row.date, totals)
+
+    if (row.contributions > 0) {
+      memberTotals.set(row.person, (memberTotals.get(row.person) ?? 0) + row.contributions)
+      let perDay = memberByDay.get(row.date)
+      if (!perDay) {
+        perDay = new Map<string, number>()
+        memberByDay.set(row.date, perDay)
+      }
+      perDay.set(row.person, (perDay.get(row.person) ?? 0) + row.contributions)
+    }
+  }
+
+  const personColors = personColorMap(data.people)
+  const personNames = new Map(data.people.map(person => [person.id, person.name]))
+
+  const ranked = [...memberTotals.entries()]
+    .filter(([, value]) => value > 0)
+    .sort(([, left], [, right]) => right - left)
+
+  const topMembers = ranked.slice(0, MAX_STACK_GROUPS)
+  const overflowMembers = ranked.slice(MAX_STACK_GROUPS)
+  const topIds = new Set(topMembers.map(([id]) => id))
+
+  const series: StackSeries[] = topMembers.map(([id, value], index) => ({
+    id,
+    name: personNames.get(id) ?? id,
+    color: personColors.get(id) ?? STATIC_COLORS[index % STATIC_COLORS.length],
+    total: value,
+    dataKey: `member_${id}`,
+  }))
+
+  if (overflowMembers.length > 0) {
+    const otherTotal = overflowMembers.reduce((sum, [, value]) => sum + value, 0)
+    series.push({
+      id: OTHER_ID,
+      name: `Other (${overflowMembers.length})`,
+      color: OTHER_COLOR,
+      total: otherTotal,
+      dataKey: `member_${OTHER_ID}`,
+    })
+  }
+
+  const days: DailyContributionStackRow[] = dayKeys.map(date => {
+    const totals = dayTotals.get(date) ?? { contributions: 0, commits: 0 }
+    const perDay = memberByDay.get(date)
+    const memberValues: Record<string, number> = {}
+    let otherValue = 0
+
+    if (perDay) {
+      for (const [personId, value] of perDay.entries()) {
+        if (topIds.has(personId)) {
+          memberValues[personId] = value
+        } else {
+          otherValue += value
+        }
+      }
+    }
+    if (overflowMembers.length > 0 && otherValue > 0) {
+      memberValues[OTHER_ID] = otherValue
+    }
+
+    const row: DailyContributionStackRow = {
+      date,
+      contributions: totals.contributions,
+      commits: totals.commits,
+      memberValues,
+    }
+    for (const item of series) {
+      row[item.dataKey] = memberValues[item.id] ?? 0
+    }
+    return row
+  })
+
+  const totalContributions = ranked.reduce((sum, [, value]) => sum + value, 0)
+  return { days, series, totalContributions }
 }

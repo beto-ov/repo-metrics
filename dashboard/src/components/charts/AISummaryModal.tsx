@@ -3,8 +3,8 @@ import { createPortal } from 'react-dom'
 import { useFilters } from '../../context/FilterContext'
 import { useAISummary } from '../../hooks/useAISummary'
 import type {
-  AISummaryCommit,
   AISummaryDetail,
+  AISummaryEffortScope,
   AISummaryInitialScope,
   AISummaryScope,
   AISummaryTopic,
@@ -14,15 +14,24 @@ import type {
 import type { MetricsData } from '../../types/metrics'
 import {
   buildScopeCacheKey,
+  computeEffortShares,
   computeScopePreview,
+  effortCircleMetrics,
+  formatEffortPercent,
   formatSummaryMarkdown,
   formatSummaryRange,
+  getContributorPoints,
+  getDetailPoints,
+  getSummaryTotalPoints,
+  getTopicPoints,
   groupTopicsByMember,
+  type EffortCircleSize,
   type MemberTopicItem,
 } from '../../utils/aiSummary'
 import { personColorMap } from '../../utils/colors'
+import { CONTRIBUTION_FORMULA, formatContributions } from '../../utils/contributions'
 import { addDays, daysBetween, parseISODate, toISODate } from '../../utils/dateUtils'
-import { formatCompact, formatDate, formatNumber } from '../../utils/formatters'
+import { formatNumber } from '../../utils/formatters'
 import { PersonSelector } from '../filters/PersonSelector'
 import { RepoSelector } from '../filters/RepoSelector'
 
@@ -44,15 +53,6 @@ const CATEGORY_LABELS: Record<TopicCategory, string> = {
   ops: 'Ops',
 }
 
-const COMMIT_PREVIEW_LIMIT = 8
-
-function commitGithubUrl(commit: AISummaryCommit, data: MetricsData): string | null {
-  const github = data.repos[commit.repo]?.github
-  return github?.owner && github?.name
-    ? `https://github.com/${github.owner}/${github.name}/commit/${commit.sha}`
-    : null
-}
-
 function providerDisplayName(provider: 'openai' | 'workers_ai' | null, model: string | null): string {
   if (provider === 'openai') return model ? `OpenAI · ${model}` : 'OpenAI'
   if (provider === 'workers_ai') {
@@ -62,85 +62,86 @@ function providerDisplayName(provider: 'openai' | 'workers_ai' | null, model: st
   return 'AI'
 }
 
-interface DrilldownCommitsProps {
-  commits: AISummaryCommit[]
-  data: MetricsData
-  personNameById: Map<string, string>
-  showAuthor: boolean
+interface EffortBubbleProps {
+  share: number
+  points?: number
+  size?: EffortCircleSize
+  layout?: 'stacked' | 'inline'
+  showPercent?: boolean
+  hasSiblingsWithPoints?: boolean
+  tintColor?: string
+  title?: string
 }
 
-function DrilldownCommits({ commits, data, personNameById, showAuthor }: DrilldownCommitsProps) {
-  const [showAll, setShowAll] = useState(false)
-  if (commits.length === 0) return null
-
-  const visible = showAll ? commits : commits.slice(0, COMMIT_PREVIEW_LIMIT)
-  const hiddenCount = commits.length - visible.length
+function EffortBubble({
+  share,
+  points,
+  size = 'lg',
+  layout = 'stacked',
+  showPercent = true,
+  hasSiblingsWithPoints = false,
+  tintColor = 'var(--accent)',
+  title,
+}: EffortBubbleProps) {
+  const metrics = effortCircleMetrics(share, size)
+  const percentText = showPercent
+    ? formatEffortPercent(share, { points, hasSiblingsWithPoints })
+    : null
 
   return (
-    <div className="ai-drilldown-commits">
-      <div className="ai-drilldown-subheading">
-        <span>Underlying Git commits</span>
-        <small>{formatNumber(commits.length)} {commits.length === 1 ? 'commit' : 'commits'}</small>
-      </div>
-      <ul>
-        {visible.map(commit => {
-          const url = commitGithubUrl(commit, data)
-          const repoName = data.repos[commit.repo]?.display_name ?? commit.repo
-          return (
-            <li key={commit.sha}>
-              <time dateTime={commit.date}>{formatDate(commit.date, { month: 'short', day: 'numeric' })}</time>
-              <div className="ai-commit-body">
-                <strong>{commit.subject}</strong>
-                <span className="ai-commit-meta">
-                  {showAuthor && (
-                    <>
-                      <span>{personNameById.get(commit.person) ?? commit.person}</span>
-                      <i aria-hidden="true">/</i>
-                    </>
-                  )}
-                  <span>{repoName}</span>
-                  <i aria-hidden="true">/</i>
-                  {url ? (
-                    <a href={url} target="_blank" rel="noreferrer">{commit.sha.slice(0, 7)} ↗</a>
-                  ) : (
-                    <code>{commit.sha.slice(0, 7)}</code>
-                  )}
-                </span>
-              </div>
-              <span className="ai-commit-lines">
-                <b className="added-number">+{formatCompact(commit.lines_added)}</b>
-                {commit.lines_deleted > 0 && <b className="deleted-number">−{formatCompact(commit.lines_deleted)}</b>}
-              </span>
-            </li>
-          )
-        })}
-      </ul>
-      {hiddenCount > 0 && (
-        <button type="button" className="ai-show-more-commits" onClick={() => setShowAll(true)}>
-          Show all {formatNumber(commits.length)} commits (+{formatNumber(hiddenCount)} more)
-        </button>
-      )}
-    </div>
+    <span
+      className={`ai-effort-indicator is-${layout} is-${size}${share <= 0 ? ' is-empty' : ''}`}
+      title={title}
+      aria-label={title ?? (percentText ? `${percentText} effort share` : undefined)}
+    >
+      <span
+        className="ai-effort-slot"
+        style={{ width: metrics.slotSize, height: metrics.slotSize }}
+        aria-hidden="true"
+      >
+        <span
+          className="ai-effort-circle"
+          style={{
+            width: metrics.diameter,
+            height: metrics.diameter,
+            background: `color-mix(in srgb, ${tintColor} ${metrics.fillPercent}%, transparent)`,
+            borderColor: `color-mix(in srgb, ${tintColor} ${metrics.borderPercent}%, transparent)`,
+          }}
+        />
+      </span>
+      {percentText && <span className="ai-effort-pct">{percentText}</span>}
+    </span>
   )
 }
 
 interface DrilldownDetailsProps {
   details: AISummaryDetail[]
-  commits: AISummaryCommit[]
   data: MetricsData
   personNameById: Map<string, string>
   showAuthor: boolean
   collaborators?: string[]
+  totalSummaryPoints?: number
+  globalDenominatorPoints?: number
 }
 
 function TopicDrilldown({
   details,
-  commits,
   data,
   personNameById,
   showAuthor,
   collaborators = [],
+  totalSummaryPoints = 0,
+  globalDenominatorPoints = 0,
 }: DrilldownDetailsProps) {
+  const detailPoints = useMemo(() => details.map(getDetailPoints), [details])
+  const topicShares = useMemo(() => computeEffortShares(detailPoints), [detailPoints])
+  const useGlobalScale = globalDenominatorPoints > 0
+  const detailShares = useMemo(
+    () => (useGlobalScale ? detailPoints.map(pts => Math.min(1, pts / globalDenominatorPoints)) : topicShares),
+    [detailPoints, globalDenominatorPoints, topicShares, useGlobalScale],
+  )
+  const detailsWithPoints = useMemo(() => detailPoints.filter(pts => pts > 0).length, [detailPoints])
+
   return (
     <div className="ai-topic-drilldown">
       {collaborators.length > 0 && (
@@ -152,41 +153,70 @@ function TopicDrilldown({
         <div className="ai-drilldown-section">
           <div className="ai-drilldown-subheading">
             <span>One level down · key deliverables</span>
-            <small>{details.length} {details.length === 1 ? 'item' : 'items'}</small>
+            <small>
+              {details.length} {details.length === 1 ? 'item' : 'items'}
+              {detailsWithPoints > 0 && (useGlobalScale ? ' · % of all members' : ' · % of topic')}
+            </small>
           </div>
           <ul className="ai-detail-bullets">
-            {details.map(detail => (
-              <li key={detail.id}>
-                <span className="ai-detail-bullet-dot" aria-hidden="true" />
-                <div className="ai-detail-bullet-copy">
-                  <p>
-                    {showAuthor && detail.person && (
-                      <strong className="ai-detail-author">{personNameById.get(detail.person) ?? detail.person}: </strong>
-                    )}
-                    {detail.label}
-                  </p>
-                  <div className="ai-detail-bullet-tags">
-                    {detail.repos.map(repoId => (
-                      <span key={repoId} className="ai-repo-chip">
-                        {data.repos[repoId]?.display_name ?? repoId}
-                      </span>
-                    ))}
-                    {detail.commit_count > 0 && (
-                      <small>{detail.commit_count} {detail.commit_count === 1 ? 'commit' : 'commits'}</small>
-                    )}
+            {details.map((detail, idx) => {
+              const pts = detailPoints[idx]
+              const share = detailShares[idx]
+              const topicShare = topicShares[idx]
+              const hasPts = pts > 0
+              const hasSiblings = useGlobalScale ? true : detailsWithPoints > 1
+              const pctLabel = hasPts
+                ? formatEffortPercent(share, { points: pts, hasSiblingsWithPoints: hasSiblings })
+                : null
+              const pctOfTopic = hasPts
+                ? formatEffortPercent(topicShare, { points: pts, hasSiblingsWithPoints: detailsWithPoints > 1 })
+                : null
+              const shareOfTotal = hasPts && totalSummaryPoints > 0
+                ? formatEffortPercent(pts / totalSummaryPoints, { points: pts, hasSiblingsWithPoints: true })
+                : null
+              const detailTooltip = hasPts
+                ? useGlobalScale
+                  ? `${pctLabel} of all members' effort · ${formatContributions(pts)} pts (${pctOfTopic} of topic)${detail.commit_count > 0 ? ` · ${formatNumber(detail.commit_count)} ${detail.commit_count === 1 ? 'commit' : 'commits'}` : ''}`
+                  : `${pctLabel} of topic effort · ${formatContributions(pts)} pts${shareOfTotal ? ` (${shareOfTotal} of total)` : ''}${detail.commit_count > 0 ? ` · ${formatNumber(detail.commit_count)} ${detail.commit_count === 1 ? 'commit' : 'commits'}` : ''}`
+                : undefined
+              return (
+                <li key={detail.id}>
+                  <EffortBubble
+                    share={share}
+                    points={pts}
+                    size="sm"
+                    layout="stacked"
+                    showPercent={hasPts}
+                    hasSiblingsWithPoints={hasSiblings}
+                    title={detailTooltip}
+                  />
+                  <div className="ai-detail-bullet-copy">
+                    <p>
+                      {showAuthor && detail.person && (
+                        <strong className="ai-detail-author">{personNameById.get(detail.person) ?? detail.person}: </strong>
+                      )}
+                      {detail.label}
+                    </p>
+                    <div className="ai-detail-bullet-tags">
+                      {detail.repos.map(repoId => (
+                        <span key={repoId} className="ai-repo-chip">
+                          {data.repos[repoId]?.display_name ?? repoId}
+                        </span>
+                      ))}
+                      {hasPts && (
+                        <small className="ai-detail-pts">{formatContributions(pts)} pts</small>
+                      )}
+                      {detail.commit_count > 0 && (
+                        <small>{detail.commit_count} {detail.commit_count === 1 ? 'commit' : 'commits'}</small>
+                      )}
+                    </div>
                   </div>
-                </div>
-              </li>
-            ))}
+                </li>
+              )
+            })}
           </ul>
         </div>
       )}
-      <DrilldownCommits
-        commits={commits}
-        data={data}
-        personNameById={personNameById}
-        showAuthor={showAuthor}
-      />
     </div>
   )
 }
@@ -221,6 +251,7 @@ export function AISummaryModal({ data, initialScope, onClose }: Props) {
     () => initialScope.people.some(id => automationIds.has(id)),
   )
   const [viewMode, setViewMode] = useState<AISummaryViewMode>('by_member')
+  const [effortScope, setEffortScope] = useState<AISummaryEffortScope>('member')
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set())
   const [copiedMarkdown, setCopiedMarkdown] = useState(false)
 
@@ -306,13 +337,60 @@ export function AISummaryModal({ data, initialScope, onClose }: Props) {
     [data, result],
   )
 
+  const summaryTotalPoints = useMemo(
+    () => (result ? getSummaryTotalPoints(result) : 0),
+    [result],
+  )
+
+  const unifiedTopics = useMemo(() => {
+    if (!result) return []
+    const sorted = [...result.topics].sort(
+      (a, b) => getTopicPoints(b) - getTopicPoints(a) || b.commit_count - a.commit_count || b.changed_lines - a.changed_lines,
+    )
+    const pointsList = sorted.map(getTopicPoints)
+    const shares = computeEffortShares(pointsList)
+    return sorted.map((topic, idx) => ({
+      topic,
+      points: pointsList[idx],
+      share: shares[idx],
+    }))
+  }, [result])
+
+  const membersWithPointsCount = useMemo(
+    () => memberGroups.filter(group => group.totalPoints > 0).length,
+    [memberGroups],
+  )
+
+  const allMembersDenominator = useMemo(() => {
+    const totalTeamPoints = memberGroups.reduce((sum, group) => sum + group.totalPoints, 0)
+    const totalAttributedPoints = memberGroups.reduce((sum, group) => sum + group.attributedPoints, 0)
+    return Math.max(totalTeamPoints, totalAttributedPoints)
+  }, [memberGroups])
+
+  const totalMemberTopicsWithPoints = useMemo(
+    () => memberGroups.reduce((sum, group) => sum + group.topics.filter(topic => topic.points > 0).length, 0),
+    [memberGroups],
+  )
+
+  const effectiveEffortScope: AISummaryEffortScope = memberGroups.length > 1 ? effortScope : 'member'
+
+  const topicsWithPointsCount = useMemo(
+    () => unifiedTopics.filter(entry => entry.points > 0).length,
+    [unifiedTopics],
+  )
+
+  const previewMembersWithPointsCount = useMemo(
+    () => preview.members.filter(member => member.points > 0).length,
+    [preview.members],
+  )
+
   const allExpandKeys = useMemo(() => {
     if (!result) return []
     if (viewMode === 'by_member') {
       return memberGroups.flatMap(group => group.topics.map(topic => `m:${group.personId}:${topic.topicId}`))
     }
-    return result.topics.map(topic => `t:${topic.id}`)
-  }, [memberGroups, result, viewMode])
+    return unifiedTopics.map(entry => `t:${entry.topic.id}`)
+  }, [memberGroups, result, unifiedTopics, viewMode])
 
   const allExpanded = allExpandKeys.length > 0 && allExpandKeys.every(key => expandedKeys.has(key))
 
@@ -375,16 +453,43 @@ export function AISummaryModal({ data, initialScope, onClose }: Props) {
 
   function handleCopyMarkdown() {
     if (!result || typeof window === 'undefined' || !navigator.clipboard) return
-    const md = formatSummaryMarkdown(result, viewMode, data)
+    const md = formatSummaryMarkdown(result, viewMode, data, effectiveEffortScope)
     void navigator.clipboard.writeText(md).then(() => {
       setCopiedMarkdown(true)
       window.setTimeout(() => setCopiedMarkdown(false), 1800)
     })
   }
 
-  function renderMemberTopicRow(personId: string, topic: MemberTopicItem) {
+  function renderMemberTopicRow(
+    personId: string,
+    memberName: string,
+    topic: MemberTopicItem,
+    memberTopicsWithPoints: number,
+  ) {
     const key = `m:${personId}:${topic.topicId}`
     const expanded = expandedKeys.has(key)
+    const hasPts = topic.points > 0
+    const useAllScope = effectiveEffortScope === 'all'
+    const displayShare = useAllScope ? topic.shareOfTeam : topic.shareOfMember
+    const siblingCount = useAllScope ? totalMemberTopicsWithPoints : memberTopicsWithPoints
+    const pctOfMember = hasPts
+      ? formatEffortPercent(topic.shareOfMember, {
+          points: topic.points,
+          hasSiblingsWithPoints: memberTopicsWithPoints > 1,
+        })
+      : null
+    const pctOfTeam = hasPts && memberGroups.length > 1 && topic.shareOfTeam > 0
+      ? formatEffortPercent(topic.shareOfTeam, {
+          points: topic.points,
+          hasSiblingsWithPoints: totalMemberTopicsWithPoints > 1,
+        })
+      : null
+    const effortTitle = hasPts
+      ? useAllScope && pctOfTeam
+        ? `${pctOfTeam} of all members' effort · ${formatContributions(topic.points)} pts (${pctOfMember} of ${memberName}) · ${formatNumber(topic.commitCount)} ${topic.commitCount === 1 ? 'commit' : 'commits'}`
+        : `${pctOfMember} of ${memberName}'s effort · ${formatContributions(topic.points)} pts${pctOfTeam ? ` (${pctOfTeam} of all members)` : ''} · ${formatNumber(topic.commitCount)} ${topic.commitCount === 1 ? 'commit' : 'commits'}`
+      : `${formatNumber(topic.commitCount)} ${topic.commitCount === 1 ? 'commit' : 'commits'}`
+
     return (
       <article className={`ai-topic-row${expanded ? ' is-expanded' : ''}`} key={key}>
         <button
@@ -393,6 +498,15 @@ export function AISummaryModal({ data, initialScope, onClose }: Props) {
           aria-expanded={expanded}
           onClick={() => toggleExpand(key)}
         >
+          <EffortBubble
+            share={displayShare}
+            points={topic.points}
+            size="lg"
+            layout="stacked"
+            showPercent={siblingCount > 0}
+            hasSiblingsWithPoints={siblingCount > 1}
+            title={effortTitle}
+          />
           <span className={`ai-category-pill cat-${topic.category}`}>
             {CATEGORY_LABELS[topic.category]}
           </span>
@@ -411,8 +525,10 @@ export function AISummaryModal({ data, initialScope, onClose }: Props) {
                 <span className="ai-repo-chip">+{topic.repos.length - 3}</span>
               )}
             </div>
-            <span className="ai-topic-count">
-              {formatNumber(topic.commitCount)} {topic.commitCount === 1 ? 'commit' : 'commits'}
+            <span className="ai-topic-count" title={CONTRIBUTION_FORMULA}>
+              {hasPts && <b className="ai-topic-pts">{formatContributions(topic.points)} pts</b>}
+              {hasPts && <i aria-hidden="true">·</i>}
+              <span>{formatNumber(topic.commitCount)} {topic.commitCount === 1 ? 'commit' : 'commits'}</span>
             </span>
             <span className={`ai-topic-chevron${expanded ? ' is-open' : ''}`} aria-hidden="true">▾</span>
           </div>
@@ -421,20 +537,37 @@ export function AISummaryModal({ data, initialScope, onClose }: Props) {
         {expanded && (
           <TopicDrilldown
             details={topic.details}
-            commits={topic.commits}
             data={data}
             personNameById={personNameById}
             showAuthor={false}
             collaborators={topic.collaborators}
+            totalSummaryPoints={summaryTotalPoints}
+            globalDenominatorPoints={useAllScope ? allMembersDenominator : 0}
           />
         )}
       </article>
     )
   }
 
-  function renderUnifiedTopicRow(topic: AISummaryTopic) {
+  function renderUnifiedTopicRow(topic: AISummaryTopic, topicPts: number, topicShare: number) {
     const key = `t:${topic.id}`
     const expanded = expandedKeys.has(key)
+    const hasPts = topicPts > 0
+    const pctLabel = hasPts
+      ? formatEffortPercent(topicShare, {
+          points: topicPts,
+          hasSiblingsWithPoints: topicsWithPointsCount > 1,
+        })
+      : null
+    const effortTitle = hasPts
+      ? `${pctLabel} of total effort · ${formatContributions(topicPts)} pts · ${formatNumber(topic.commit_count)} ${topic.commit_count === 1 ? 'commit' : 'commits'}`
+      : `${formatNumber(topic.commit_count)} ${topic.commit_count === 1 ? 'commit' : 'commits'}`
+
+    const contributorPoints = topic.contributors.map(contributor => getContributorPoints(topic, contributor))
+    const contributorShares = computeEffortShares(contributorPoints)
+    const contributorsWithPoints = contributorPoints.filter(pts => pts > 0).length
+    const showContributorShares = topic.contributors.length > 1 && contributorsWithPoints > 0
+
     return (
       <article className={`ai-topic-card${expanded ? ' is-expanded' : ''}`} key={key}>
         <button
@@ -443,6 +576,15 @@ export function AISummaryModal({ data, initialScope, onClose }: Props) {
           aria-expanded={expanded}
           onClick={() => toggleExpand(key)}
         >
+          <EffortBubble
+            share={topicShare}
+            points={topicPts}
+            size="lg"
+            layout="stacked"
+            showPercent={topicsWithPointsCount > 0}
+            hasSiblingsWithPoints={topicsWithPointsCount > 1}
+            title={effortTitle}
+          />
           <span className={`ai-category-pill cat-${topic.category}`}>
             {CATEGORY_LABELS[topic.category]}
           </span>
@@ -450,13 +592,41 @@ export function AISummaryModal({ data, initialScope, onClose }: Props) {
             <strong>{topic.title}</strong>
             <p>{topic.summary}</p>
             <div className="ai-topic-contributors">
-              {topic.contributors.map(contributor => (
-                <span key={contributor.person} className="ai-person-badge">
-                  <i style={{ background: personColors.get(contributor.person) ?? 'var(--accent)' }} />
-                  <b>{personNameById.get(contributor.person) ?? contributor.person}</b>
-                  {contributor.commit_count > 0 && <small>{contributor.commit_count}</small>}
-                </span>
-              ))}
+              {topic.contributors.map((contributor, idx) => {
+                const personColor = personColors.get(contributor.person) ?? 'var(--accent)'
+                const personName = personNameById.get(contributor.person) ?? contributor.person
+                const cPts = contributorPoints[idx]
+                const cShare = contributorShares[idx]
+                const cMetrics = showContributorShares ? effortCircleMetrics(cShare, 'sm') : null
+                const cPct = showContributorShares && cPts > 0
+                  ? formatEffortPercent(cShare, { points: cPts, hasSiblingsWithPoints: contributorsWithPoints > 1 })
+                  : null
+                const badgeTitle = cPts > 0
+                  ? `${personName}: ${cPct ? `${cPct} of topic · ` : ''}${formatContributions(cPts)} pts · ${formatNumber(contributor.commit_count)} ${contributor.commit_count === 1 ? 'commit' : 'commits'}`
+                  : undefined
+                return (
+                  <span key={contributor.person} className="ai-person-badge" title={badgeTitle}>
+                    <i
+                      style={
+                        cMetrics
+                          ? {
+                              width: Math.min(11, Math.max(5, cMetrics.diameter * 0.78)),
+                              height: Math.min(11, Math.max(5, cMetrics.diameter * 0.78)),
+                              background: `color-mix(in srgb, ${personColor} ${cMetrics.fillPercent}%, transparent)`,
+                              border: `1.5px solid color-mix(in srgb, ${personColor} ${cMetrics.borderPercent}%, transparent)`,
+                            }
+                          : { background: personColor }
+                      }
+                    />
+                    <b>{personName}</b>
+                    {cPct ? (
+                      <small>{cPct}</small>
+                    ) : contributor.commit_count > 0 ? (
+                      <small>{contributor.commit_count}</small>
+                    ) : null}
+                  </span>
+                )
+              })}
             </div>
           </div>
           <div className="ai-topic-right">
@@ -470,8 +640,10 @@ export function AISummaryModal({ data, initialScope, onClose }: Props) {
                 <span className="ai-repo-chip">+{topic.repos.length - 3}</span>
               )}
             </div>
-            <span className="ai-topic-count">
-              {formatNumber(topic.commit_count)} {topic.commit_count === 1 ? 'commit' : 'commits'}
+            <span className="ai-topic-count" title={CONTRIBUTION_FORMULA}>
+              {hasPts && <b className="ai-topic-pts">{formatContributions(topicPts)} pts</b>}
+              {hasPts && <i aria-hidden="true">·</i>}
+              <span>{formatNumber(topic.commit_count)} {topic.commit_count === 1 ? 'commit' : 'commits'}</span>
             </span>
             <span className={`ai-topic-chevron${expanded ? ' is-open' : ''}`} aria-hidden="true">▾</span>
           </div>
@@ -481,23 +653,45 @@ export function AISummaryModal({ data, initialScope, onClose }: Props) {
           <div className="ai-unified-drilldown-wrap">
             {topic.contributors.length > 1 && (
               <div className="ai-contributor-roles">
-                {topic.contributors.map(contributor => (
-                  <div key={contributor.person} className="ai-contributor-role-row">
-                    <span className="ai-person-badge">
-                      <i style={{ background: personColors.get(contributor.person) ?? 'var(--accent)' }} />
-                      <b>{personNameById.get(contributor.person) ?? contributor.person}</b>
-                    </span>
-                    <p>{contributor.role}</p>
-                  </div>
-                ))}
+                {topic.contributors.map((contributor, idx) => {
+                  const personColor = personColors.get(contributor.person) ?? 'var(--accent)'
+                  const personName = personNameById.get(contributor.person) ?? contributor.person
+                  const cPts = contributorPoints[idx]
+                  const cShare = contributorShares[idx]
+                  const cPct = cPts > 0
+                    ? formatEffortPercent(cShare, { points: cPts, hasSiblingsWithPoints: contributorsWithPoints > 1 })
+                    : null
+                  return (
+                    <div key={contributor.person} className="ai-contributor-role-row">
+                      <span className="ai-person-badge">
+                        {showContributorShares && cPts > 0 ? (
+                          <EffortBubble
+                            share={cShare}
+                            points={cPts}
+                            size="sm"
+                            layout="inline"
+                            showPercent={false}
+                            tintColor={personColor}
+                            title={`${cPct} of topic effort · ${formatContributions(cPts)} pts`}
+                          />
+                        ) : (
+                          <i style={{ background: personColor }} />
+                        )}
+                        <b>{personName}</b>
+                        {showContributorShares && cPct && <small>{cPct}</small>}
+                      </span>
+                      <p>{contributor.role}</p>
+                    </div>
+                  )
+                })}
               </div>
             )}
             <TopicDrilldown
               details={topic.details}
-              commits={topic.commits}
               data={data}
               personNameById={personNameById}
               showAuthor={topic.contributors.length > 1}
+              totalSummaryPoints={summaryTotalPoints}
             />
           </div>
         )}
@@ -646,7 +840,7 @@ export function AISummaryModal({ data, initialScope, onClose }: Props) {
                   <h3>Ready to summarize {formatSummaryRange(from, to)}</h3>
                   <p>
                     {preview.totalCommits > 0
-                      ? `${formatNumber(preview.totalCommits)} commits across ${preview.members.length} ${preview.members.length === 1 ? 'member' : 'members'} and ${preview.activeRepos} ${preview.activeRepos === 1 ? 'repository' : 'repositories'}. Summaries run only when you click Generate.`
+                      ? `${formatNumber(preview.totalCommits)} commits${preview.totalPoints > 0 ? ` (${formatContributions(preview.totalPoints)} pts)` : ''} across ${preview.members.length} ${preview.members.length === 1 ? 'member' : 'members'} and ${preview.activeRepos} ${preview.activeRepos === 1 ? 'repository' : 'repositories'}. Summaries run only when you click Generate.`
                       : 'No recorded commits match this timeframe and filter scope.'}
                   </p>
                 </div>
@@ -658,6 +852,8 @@ export function AISummaryModal({ data, initialScope, onClose }: Props) {
                   <div className="ai-preview-chips">
                     {preview.members.map(member => {
                       const focused = selectedPeople.length === 1 && selectedPeople[0] === member.id
+                      const memberColor = personColors.get(member.id) ?? 'var(--accent)'
+                      const showShare = preview.members.length > 1 && preview.totalPoints > 0 && member.points > 0
                       return (
                         <button
                           key={member.id}
@@ -666,9 +862,29 @@ export function AISummaryModal({ data, initialScope, onClose }: Props) {
                           onClick={() => toggleMemberChip(member.id)}
                           title={focused ? 'Click to reset to all members' : `Focus summary on ${member.name}`}
                         >
-                          <i style={{ background: personColors.get(member.id) ?? 'var(--accent)' }} />
+                          {showShare ? (
+                            <EffortBubble
+                              share={member.share}
+                              points={member.points}
+                              size="sm"
+                              layout="inline"
+                              showPercent={false}
+                              tintColor={memberColor}
+                              title={`${formatEffortPercent(member.share, { points: member.points, hasSiblingsWithPoints: previewMembersWithPointsCount > 1 })} of scope effort · ${formatContributions(member.points)} pts`}
+                            />
+                          ) : (
+                            <i className="ai-preview-dot" style={{ background: memberColor }} />
+                          )}
                           <strong>{member.name}</strong>
-                          <span>{formatNumber(member.commits)} commits · {member.repos} {member.repos === 1 ? 'repo' : 'repos'}</span>
+                          {showShare && (
+                            <b className="ai-effort-pct">
+                              {formatEffortPercent(member.share, { points: member.points, hasSiblingsWithPoints: previewMembersWithPointsCount > 1 })}
+                            </b>
+                          )}
+                          <span>
+                            {member.points > 0 ? `${formatContributions(member.points)} pts · ` : ''}
+                            {formatNumber(member.commits)} {member.commits === 1 ? 'commit' : 'commits'} · {member.repos} {member.repos === 1 ? 'repo' : 'repos'}
+                          </span>
                         </button>
                       )
                     })}
@@ -686,7 +902,7 @@ export function AISummaryModal({ data, initialScope, onClose }: Props) {
                   <span aria-hidden="true">✦</span>
                   Generate AI summary
                 </button>
-                <small>On-demand · high-level topics with one-click drilldown to deliverables &amp; Git commits</small>
+                <small>On-demand · high-level topics with one-click drilldown to key deliverables</small>
               </div>
             </section>
           )}
@@ -713,6 +929,11 @@ export function AISummaryModal({ data, initialScope, onClose }: Props) {
                 <div className="ai-headline-top">
                   <span className="eyebrow">EXECUTIVE SUMMARY · {formatSummaryRange(result.scope.from, result.scope.to).toUpperCase()}</span>
                   <div className="ai-meta-pills">
+                    {summaryTotalPoints > 0 && (
+                      <span className="is-accent" title={CONTRIBUTION_FORMULA}>
+                        {formatContributions(summaryTotalPoints)} pts
+                      </span>
+                    )}
                     <span>{formatNumber(result.stats.total_commits)} commits</span>
                     <span>{result.topics.length} {result.topics.length === 1 ? 'topic' : 'topics'}</span>
                     <span>{providerDisplayName(result.provider, result.model)}</span>
@@ -760,9 +981,55 @@ export function AISummaryModal({ data, initialScope, onClose }: Props) {
                           setExpandedKeys(new Set())
                         }}
                       >
-                        By topic ({result.topics.length})
+                        By topic ({unifiedTopics.length})
                       </button>
                     </div>
+
+                    {summaryTotalPoints > 0 && (
+                      viewMode === 'by_member' && memberGroups.length > 1 ? (
+                        <div
+                          className="ai-effort-control"
+                          title={`${CONTRIBUTION_FORMULA}. Toggle whether topic circles and percentages are relative to each member or across all members.`}
+                        >
+                          <span className="ai-effort-legend-dots" aria-hidden="true">
+                            <i className="is-sm" />
+                            <i className="is-md" />
+                            <i className="is-lg" />
+                          </span>
+                          <span className="ai-effort-control-label">Effort share</span>
+                          <div className="metric-switcher ai-effort-switcher" role="group" aria-label="Effort share basis">
+                            <button
+                              type="button"
+                              aria-pressed={effortScope === 'member'}
+                              className={effortScope === 'member' ? 'active' : ''}
+                              onClick={() => setEffortScope('member')}
+                            >
+                              Per member
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={effortScope === 'all'}
+                              className={effortScope === 'all' ? 'active' : ''}
+                              onClick={() => setEffortScope('all')}
+                            >
+                              All members
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div
+                          className="ai-effort-legend"
+                          title={`${CONTRIBUTION_FORMULA}. Topic % shows share of total summarized effort.`}
+                        >
+                          <span className="ai-effort-legend-dots" aria-hidden="true">
+                            <i className="is-sm" />
+                            <i className="is-md" />
+                            <i className="is-lg" />
+                          </span>
+                          <span>Effort share (% of total · pts)</span>
+                        </div>
+                      )
+                    )}
 
                     <div className="ai-toolbar-actions">
                       <button type="button" className="period-filter-reset" onClick={toggleExpandAll}>
@@ -776,38 +1043,79 @@ export function AISummaryModal({ data, initialScope, onClose }: Props) {
 
                   {viewMode === 'by_member' ? (
                     <div className="ai-member-list">
-                      {memberGroups.map(group => (
-                        <section className="ai-member-card" key={group.personId}>
-                          <header className="ai-member-header">
-                            <div className="ai-member-identity">
-                              <span
-                                className="ai-member-dot"
-                                style={{ background: personColors.get(group.personId) ?? 'var(--accent)' }}
-                                aria-hidden="true"
-                              />
-                              <h3>{group.name}</h3>
+                      {memberGroups.map(group => {
+                        const memberColor = personColors.get(group.personId) ?? 'var(--accent)'
+                        const memberTopicsWithPoints = group.topics.filter(t => t.points > 0).length
+                        const showTeamShare = memberGroups.length > 1 && group.totalPoints > 0
+                        const teamSharePct = showTeamShare
+                          ? formatEffortPercent(group.shareOfTeam, {
+                              points: group.totalPoints,
+                              hasSiblingsWithPoints: membersWithPointsCount > 1,
+                            })
+                          : null
+                        return (
+                          <section className="ai-member-card" key={group.personId}>
+                            <header className="ai-member-header">
+                              <div className="ai-member-identity">
+                                {showTeamShare ? (
+                                  <EffortBubble
+                                    share={group.shareOfTeam}
+                                    points={group.totalPoints}
+                                    size="md"
+                                    layout="inline"
+                                    showPercent={false}
+                                    tintColor={memberColor}
+                                    title={`${teamSharePct} of team effort · ${formatContributions(group.totalPoints)} pts · ${formatNumber(group.totalCommits)} commits`}
+                                  />
+                                ) : (
+                                  <span
+                                    className="ai-member-dot"
+                                    style={{ background: memberColor }}
+                                    aria-hidden="true"
+                                  />
+                                )}
+                                <h3>{group.name}</h3>
+                                {showTeamShare && teamSharePct && (
+                                  <span
+                                    className="ai-member-share-pill"
+                                    title={`${teamSharePct} of team effort · ${formatContributions(group.totalPoints)} pts`}
+                                  >
+                                    {teamSharePct}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="ai-member-stats">
+                                {group.totalPoints > 0 && (
+                                  <>
+                                    <span className="ai-member-pts" title={CONTRIBUTION_FORMULA}>
+                                      {formatContributions(group.totalPoints)} pts
+                                    </span>
+                                    <i aria-hidden="true">·</i>
+                                  </>
+                                )}
+                                <span>{group.topics.length} {group.topics.length === 1 ? 'topic' : 'topics'}</span>
+                                <i aria-hidden="true">·</i>
+                                <span>{formatNumber(group.totalCommits)} {group.totalCommits === 1 ? 'commit' : 'commits'}</span>
+                                <i aria-hidden="true">·</i>
+                                <span>{group.repos.length} {group.repos.length === 1 ? 'repo' : 'repos'}</span>
+                              </div>
+                            </header>
+                            <div className="ai-member-topics">
+                              {group.topics.length > 0 ? (
+                                group.topics.map(topic =>
+                                  renderMemberTopicRow(group.personId, group.name, topic, memberTopicsWithPoints),
+                                )
+                              ) : (
+                                <p className="ai-member-no-topics">Only merge or housekeeping commits in this range.</p>
+                              )}
                             </div>
-                            <div className="ai-member-stats">
-                              <span>{group.topics.length} {group.topics.length === 1 ? 'topic' : 'topics'}</span>
-                              <i aria-hidden="true">·</i>
-                              <span>{formatNumber(group.totalCommits)} commits</span>
-                              <i aria-hidden="true">·</i>
-                              <span>{group.repos.length} {group.repos.length === 1 ? 'repo' : 'repos'}</span>
-                            </div>
-                          </header>
-                          <div className="ai-member-topics">
-                            {group.topics.length > 0 ? (
-                              group.topics.map(topic => renderMemberTopicRow(group.personId, topic))
-                            ) : (
-                              <p className="ai-member-no-topics">Only merge or housekeeping commits in this range.</p>
-                            )}
-                          </div>
-                        </section>
-                      ))}
+                          </section>
+                        )
+                      })}
                     </div>
                   ) : (
                     <div className="ai-topic-list">
-                      {result.topics.map(topic => renderUnifiedTopicRow(topic))}
+                      {unifiedTopics.map(entry => renderUnifiedTopicRow(entry.topic, entry.points, entry.share))}
                     </div>
                   )}
                 </>
