@@ -16,10 +16,13 @@ jobs:
     steps:
       - name: Check required secrets
         env:
+          METRICS_PUBLISH_TOKEN: ${{ secrets.METRICS_PUBLISH_TOKEN }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
-          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
-            echo "::error::CLOUDFLARE_API_TOKEN secret is not configured in this repository."
+          if [ -n "$METRICS_PUBLISH_TOKEN" ]; then
+            echo "HAS_PUBLISH_TOKEN=true" >> "$GITHUB_ENV"
+          elif [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error::Configure METRICS_PUBLISH_TOKEN (recommended) or CLOUDFLARE_API_TOKEN with R2 edit permissions."
             exit 1
           fi
 
@@ -73,7 +76,8 @@ jobs:
           python3 -m py_compile scripts/metrics.py
           python3 scripts/metrics.py
 
-      - name: Set up Node
+      - name: Set up Node (wrangler fallback)
+        if: ${{ env.HAS_PUBLISH_TOKEN != 'true' }}
         uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -83,6 +87,7 @@ jobs:
 
       - name: Publish metrics to Cloudflare R2
         env:
+          METRICS_PUBLISH_TOKEN: ${{ secrets.METRICS_PUBLISH_TOKEN }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || '12f9ed5042ad1708f481b3e36c36c5cb' }}
         run: bash scripts/upload-metrics-r2.sh

@@ -137,10 +137,13 @@ The dashboard footer displays the last-updated timestamp alongside a compact ref
 
 Required one-time secrets for the live refresh button:
 
-1. **Cloudflare Worker secret** (`npx --yes wrangler@4 secret put GITHUB_REFRESH_TOKEN`): a fine-grained GitHub PAT with `Actions: Read and write` on `beto-ov/repo-metrics`.
+1. **Cloudflare Worker secrets**:
+   - `GITHUB_REFRESH_TOKEN` (`npx --yes wrangler@4 secret put GITHUB_REFRESH_TOKEN`): a fine-grained GitHub PAT with `Actions: Read and write` on `beto-ov/repo-metrics`.
+   - `METRICS_PUBLISH_TOKEN` (`npx --yes wrangler@4 secret put METRICS_PUBLISH_TOKEN`): scoped bearer token shared with GitHub Actions to authenticate `PUT /api/metrics/{metrics.json,commit-log.json,metrics-summary.json}` writes into R2.
 2. **GitHub repository secrets** on `beto-ov/repo-metrics`:
    - `GH_PAT`: read access to the configured `onevisa-ai` repositories.
-   - `CLOUDFLARE_API_TOKEN`: Cloudflare token with Workers R2 Storage:Edit (plus Workers Scripts:Edit, Workers Routes:Edit, and DNS:Edit if also deploying code).
+   - `METRICS_PUBLISH_TOKEN`: matches the Worker secret above (preferred; least privilege — no account-wide Cloudflare API token required in CI).
+   - `CLOUDFLARE_API_TOKEN` (optional fallback if `METRICS_PUBLISH_TOKEN` is unset): Cloudflare token with Workers R2 Storage:Edit.
    - `CLOUDFLARE_ACCOUNT_ID` (optional; defaults to `12f9ed5042ad1708f481b3e36c36c5cb`).
 
 Note: GitHub Actions can only clone repositories with GitHub remotes (the 19 `onevisa-ai` repositories). Local-only repositories (`immi-scrapper` and `ov-agents`) require a local manual run via `python3 scripts/metrics.py` + `bash scripts/upload-metrics-r2.sh`.

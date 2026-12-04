@@ -5,10 +5,13 @@
 # Usage:
 #   bash scripts/upload-metrics-r2.sh [--dry-run]
 #
-# Environment:
-#   R2_BUCKET             Target bucket name (default: engineering-pulse-data)
-#   CLOUDFLARE_API_TOKEN  Cloudflare API token with Workers R2 Storage:Edit
-#   CLOUDFLARE_ACCOUNT_ID Cloudflare account ID (defaults to wrangler.toml)
+# Modes:
+#   1. Scoped Worker publish endpoint (preferred for CI / least privilege):
+#      Set METRICS_PUBLISH_TOKEN (and optional METRICS_PUBLISH_BASE_URL,
+#      defaulting to https://engineering.onevisa.ai).
+#   2. Direct Wrangler R2 upload (for local runs with ~/.config/cloudflare/onevisa.env):
+#      Set CLOUDFLARE_API_TOKEN (with Workers R2 Storage:Edit) and optional
+#      R2_BUCKET (default: engineering-pulse-data).
 set -euo pipefail
 
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -18,6 +21,8 @@ dry_run=0
 [ "${1:-}" = "--dry-run" ] && dry_run=1
 
 bucket="${R2_BUCKET:-engineering-pulse-data}"
+publish_base="${METRICS_PUBLISH_BASE_URL:-https://engineering.onevisa.ai}"
+publish_base="${publish_base%/}"
 
 echo "==> Validating generated metrics payloads"
 for file in site/metrics.json site/commit-log.json site/metrics-summary.json; do
@@ -53,12 +58,24 @@ fi
 
 # Upload metrics-summary.json LAST because the dashboard and Worker treat its
 # generated_at timestamp as the authoritative freshness version for commit-log.json.
-for name in metrics.json commit-log.json metrics-summary.json; do
-  echo "==> Uploading ${name} to R2 bucket ${bucket}"
-  npx --yes wrangler@4 r2 object put "${bucket}/${name}" \
-    --file "site/${name}" \
-    --content-type "application/json; charset=utf-8" \
-    --remote
-done
-
-echo "==> Metrics uploaded to R2 bucket ${bucket}."
+if [ -n "${METRICS_PUBLISH_TOKEN:-}" ]; then
+  for name in metrics.json commit-log.json metrics-summary.json; do
+    echo "==> Publishing ${name} via ${publish_base}/api/metrics/${name}"
+    curl --fail-with-body -sS -X PUT \
+      -H "Authorization: Bearer ${METRICS_PUBLISH_TOKEN}" \
+      -H "Content-Type: application/json; charset=utf-8" \
+      --data-binary "@site/${name}" \
+      "${publish_base}/api/metrics/${name}"
+    echo ""
+  done
+  echo "==> Metrics published to R2 via Worker endpoint."
+else
+  for name in metrics.json commit-log.json metrics-summary.json; do
+    echo "==> Uploading ${name} to R2 bucket ${bucket}"
+    npx --yes wrangler@4 r2 object put "${bucket}/${name}" \
+      --file "site/${name}" \
+      --content-type "application/json; charset=utf-8" \
+      --remote
+  done
+  echo "==> Metrics uploaded to R2 bucket ${bucket}."
+fi

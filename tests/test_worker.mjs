@@ -552,13 +552,21 @@ function mockR2Bucket(initialEntries = {}) {
     },
     async put(key, value, options = {}) {
       calls.put += 1
-      const text = typeof value === 'string' ? value : String(value)
+      const text = typeof value === 'string'
+        ? value
+        : value instanceof ArrayBuffer
+          ? new TextDecoder().decode(value)
+          : ArrayBuffer.isView(value)
+            ? new TextDecoder().decode(value)
+            : String(value)
+      const httpEtag = `"r2-etag-${version++}"`
       store.set(key, {
         text,
-        httpEtag: `"r2-etag-${version++}"`,
+        httpEtag,
         httpMetadata: options.httpMetadata ?? { contentType: 'application/json; charset=utf-8' },
         customMetadata: options.customMetadata ?? {},
       })
+      return { key, httpEtag }
     },
   }
 }
@@ -726,4 +734,57 @@ test('POST /api/ai-summary persists digests in R2, supports cacheOnly lookups, a
   )
   assert.equal((await hitAfterRegen.json()).headline, 'Digest run #2')
   assert.equal(llmCalls, 2)
+})
+
+test('PUT /api/metrics/:name validates bearer token, filename, and writes JSON into R2', async () => {
+  const bucket = mockR2Bucket()
+  const env = mockAssetsEnv({
+    METRICS_BUCKET: bucket,
+    METRICS_PUBLISH_TOKEN: 'publish-secret-123',
+  })
+
+  const unauthorized = await handleRequest(
+    new Request('https://engineering.onevisa.ai/api/metrics/metrics-summary.json', {
+      method: 'PUT',
+      headers: { Authorization: 'Bearer wrong-token' },
+      body: '{"generated_at":"2026-12-04T06:00:00Z"}',
+    }),
+    env,
+  )
+  assert.equal(unauthorized.status, 401)
+
+  const badKey = await handleRequest(
+    new Request('https://engineering.onevisa.ai/api/metrics/index.html', {
+      method: 'PUT',
+      headers: { Authorization: 'Bearer publish-secret-123' },
+      body: '{}',
+    }),
+    env,
+  )
+  assert.equal(badKey.status, 400)
+
+  const okPut = await handleRequest(
+    new Request('https://engineering.onevisa.ai/api/metrics/metrics-summary.json', {
+      method: 'PUT',
+      headers: {
+        Authorization: 'Bearer publish-secret-123',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ generated_at: '2026-12-04T06:00:00Z', repo_count: 19 }),
+    }),
+    env,
+  )
+  assert.equal(okPut.status, 200)
+  const putJson = await okPut.json()
+  assert.equal(putJson.ok, true)
+  assert.equal(putJson.key, 'metrics-summary.json')
+  assert.ok(putJson.etag)
+
+  const fetched = await handleRequest(
+    new Request('https://engineering.onevisa.ai/metrics-summary.json'),
+    env,
+  )
+  assert.equal(fetched.status, 200)
+  assert.equal(fetched.headers.get('X-Data-Source'), 'r2')
+  assert.equal((await fetched.json()).generated_at, '2026-12-04T06:00:00Z')
 })

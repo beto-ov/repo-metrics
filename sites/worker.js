@@ -5,6 +5,7 @@ const SECURITY_HEADERS = {
 }
 
 const METRICS_JSON_PATHS = new Set(['/metrics.json', '/metrics-summary.json', '/commit-log.json'])
+const METRICS_PUBLISH_PREFIX = '/api/metrics/'
 const SUMMARY_R2_PREFIX = 'ai-summaries/v2/'
 const ACTIVE_RUN_STATUSES = new Set(['queued', 'in_progress', 'waiting', 'pending', 'requested'])
 const DEFAULT_REPO = 'beto-ov/repo-metrics'
@@ -1179,6 +1180,82 @@ async function handleRefreshTrigger(request, url, env, fetchImpl = fetch) {
   }
 }
 
+async function timingSafeTokenEqual(provided, expected) {
+  const encoder = new TextEncoder()
+  const [a, b] = await Promise.all([
+    crypto.subtle.digest('SHA-256', encoder.encode(String(provided))),
+    crypto.subtle.digest('SHA-256', encoder.encode(String(expected))),
+  ])
+  const bytesA = new Uint8Array(a)
+  const bytesB = new Uint8Array(b)
+  let diff = 0
+  for (let i = 0; i < bytesA.length; i++) {
+    diff |= bytesA[i] ^ bytesB[i]
+  }
+  return diff === 0
+}
+
+async function handleMetricsPublish(request, url, env) {
+  if (request.method !== 'PUT') {
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, { Allow: 'PUT' })
+  }
+
+  const expectedToken = String(env?.METRICS_PUBLISH_TOKEN ?? '').trim()
+  if (!expectedToken) {
+    return jsonResponse({ ok: false, error: 'Metrics publish endpoint is not configured.' }, 503)
+  }
+
+  const authHeader = String(request.headers.get('Authorization') ?? '').trim()
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader)
+  if (!match || !(await timingSafeTokenEqual(match[1].trim(), expectedToken))) {
+    return jsonResponse({ ok: false, error: 'Unauthorized.' }, 401)
+  }
+
+  const key = url.pathname.slice(METRICS_PUBLISH_PREFIX.length)
+  if (!METRICS_JSON_PATHS.has(`/${key}`)) {
+    return jsonResponse({ ok: false, error: `Unsupported metrics artifact: ${key}` }, 400)
+  }
+
+  if (!hasR2Bucket(env) || typeof env.METRICS_BUCKET.put !== 'function') {
+    return jsonResponse({ ok: false, error: 'R2 metrics bucket is not bound on this worker.' }, 503)
+  }
+
+  let payloadBytes
+  try {
+    payloadBytes = await request.arrayBuffer()
+  } catch {
+    return jsonResponse({ ok: false, error: 'Failed to read upload body.' }, 400)
+  }
+
+  if (!payloadBytes || payloadBytes.byteLength === 0) {
+    return jsonResponse({ ok: false, error: 'Upload body must not be empty.' }, 400)
+  }
+
+  const firstByte = new Uint8Array(payloadBytes, 0, Math.min(32, payloadBytes.byteLength))
+  const prefix = new TextDecoder().decode(firstByte).trimStart()
+  if (!prefix.startsWith('{') && !prefix.startsWith('[')) {
+    return jsonResponse({ ok: false, error: 'Upload body must be valid JSON.' }, 400)
+  }
+
+  try {
+    const stored = await env.METRICS_BUCKET.put(key, payloadBytes, {
+      httpMetadata: { contentType: 'application/json; charset=utf-8' },
+      customMetadata: { published_at: new Date().toISOString() },
+    })
+    return jsonResponse({
+      ok: true,
+      key,
+      size: payloadBytes.byteLength,
+      etag: stored?.httpEtag ?? null,
+    }, 200)
+  } catch (err) {
+    return jsonResponse({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to write metrics to R2.',
+    }, 502)
+  }
+}
+
 export async function handleRequest(request, env, fetchImpl = fetch) {
   const url = new URL(request.url)
   if (url.pathname === '/api/refresh/status') {
@@ -1192,6 +1269,9 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
   }
   if (url.pathname === '/api/ai-summary') {
     return handleAISummary(request, url, env, fetchImpl)
+  }
+  if (url.pathname.startsWith(METRICS_PUBLISH_PREFIX)) {
+    return handleMetricsPublish(request, url, env)
   }
 
   const pathname = url.pathname === '/' ? '/index.html' : url.pathname
