@@ -93,6 +93,11 @@ export function useDataRefresh(
   const [runUrl, setRunUrl] = useState<string | null>(null)
   const controllerRef = useRef<AbortController | null>(null)
   const resetTimerRef = useRef<number | null>(null)
+  const latestGeneratedAtRef = useRef(currentGeneratedAt)
+
+  useEffect(() => {
+    latestGeneratedAtRef.current = currentGeneratedAt
+  }, [currentGeneratedAt])
 
   const clearResetTimer = useCallback(() => {
     if (resetTimerRef.current !== null) {
@@ -109,13 +114,6 @@ export function useDataRefresh(
       setRunUrl(null)
       resetTimerRef.current = null
     }, TRANSIENT_STATUS_MS)
-  }, [clearResetTimer])
-
-  useEffect(() => {
-    return () => {
-      controllerRef.current?.abort()
-      clearResetTimer()
-    }
   }, [clearResetTimer])
 
   const reloadUntilFresh = useCallback(
@@ -135,6 +133,114 @@ export function useDataRefresh(
     },
     [reload],
   )
+
+  const pollWorkflowRun = useCallback(
+    async (
+      initialRunId: number | null,
+      previousRunId: number | null,
+      previousGeneratedAt: string,
+      signal: AbortSignal,
+    ): Promise<void> => {
+      let trackedRunId = initialRunId
+      const startedAt = Date.now()
+
+      for (let attempt = 0; attempt < MAX_POLL_ATTEMPTS; attempt++) {
+        const waited = await sleep(POLL_INTERVAL_MS, signal)
+        if (!waited) return
+
+        const statusResponse = await fetch('/api/refresh/status', {
+          cache: 'no-store',
+          signal,
+        })
+        if (!statusResponse.ok) continue
+
+        const statusPayload = (await statusResponse.json().catch(() => null)) as RefreshStatusResponse | null
+        const run = statusPayload?.run ?? null
+        if (!run) continue
+
+        // Wait until GitHub registers the newly dispatched run instead of reading the old completed run.
+        if (trackedRunId === null) {
+          if (previousRunId !== null && run.id === previousRunId) {
+            if (Date.now() - startedAt < NEW_RUN_WAIT_MS) continue
+          } else {
+            trackedRunId = run.id
+          }
+        }
+
+        if (run.html_url) setRunUrl(run.html_url)
+
+        if (run.status === 'in_progress') {
+          setPhase('building')
+          setDetailMessage('Collecting commits across OneVisa repositories and publishing…')
+          continue
+        }
+
+        if (run.status !== 'completed') {
+          setPhase('queued')
+          setDetailMessage('Refresh workflow is queued in GitHub Actions…')
+          continue
+        }
+
+        if (run.conclusion === 'success') {
+          setPhase('reloading')
+          setDetailMessage('Refresh complete. Loading fresh metrics…')
+          const result = await reloadUntilFresh(previousGeneratedAt, signal)
+          if (signal.aborted) return
+          setPhase(result === 'updated' ? 'updated' : 'up_to_date')
+          setDetailMessage(
+            result === 'updated'
+              ? 'Dashboard refreshed with newly published metrics.'
+              : 'Workflow finished and data was reloaded.',
+          )
+          scheduleIdleReset()
+          return
+        }
+
+        setPhase('error')
+        setDetailMessage(`Refresh workflow ended with status: ${run.conclusion ?? 'failed'}.`)
+        return
+      }
+
+      setPhase('error')
+      setDetailMessage('Timed out waiting for the refresh workflow to finish.')
+    },
+    [reloadUntilFresh, scheduleIdleReset],
+  )
+
+  // Resume tracking automatically if the user reloads the page while a refresh
+  // workflow is already running on GitHub Actions.
+  useEffect(() => {
+    const controller = new AbortController()
+    controllerRef.current = controller
+    const { signal } = controller
+
+    async function resumeIfActive() {
+      try {
+        const statusResponse = await fetch('/api/refresh/status', {
+          cache: 'no-store',
+          signal,
+        })
+        if (!statusResponse.ok || signal.aborted) return
+        const statusPayload = (await statusResponse.json().catch(() => null)) as RefreshStatusResponse | null
+        if (!statusPayload?.configured || !statusPayload.active || !statusPayload.run || signal.aborted) return
+
+        const run = statusPayload.run
+        if (run.html_url) setRunUrl(run.html_url)
+        setPhase(run.status === 'in_progress' ? 'building' : 'queued')
+        setDetailMessage('A refresh workflow is in progress. Waiting for updated metrics…')
+        await pollWorkflowRun(run.id, null, latestGeneratedAtRef.current, signal)
+      } catch {
+        // Ignore abort / unconfigured / local dev 404 on initial check.
+      }
+    }
+
+    void resumeIfActive()
+    return () => {
+      controller.abort()
+      controllerRef.current?.abort()
+      clearResetTimer()
+    }
+  }, [clearResetTimer, pollWorkflowRun])
 
   const triggerRefresh = useCallback(async () => {
     if (ACTIVE_PHASE_SET.has(phase)) return
@@ -204,83 +310,23 @@ export function useDataRefresh(
         return
       }
 
-      let trackedRunId: number | null = payload.run?.id ?? null
+      const trackedRunId: number | null = payload.run?.id ?? null
       const previousRunId: number | null = payload.previous_run_id ?? null
       if (payload.run?.html_url) setRunUrl(payload.run.html_url)
       setPhase(payload.run?.status === 'in_progress' ? 'building' : 'queued')
       setDetailMessage(
         payload.state === 'already_running'
-          ? 'A refresh workflow is already running. Waiting for deployment…'
-          : 'Rebuild dispatched via GitHub Actions. Waiting for deployment…',
+          ? 'A refresh workflow is already running. Waiting for updated metrics…'
+          : 'Refresh dispatched via GitHub Actions. Waiting for updated metrics…',
       )
 
-      const startedAt = Date.now()
-
-      for (let attempt = 0; attempt < MAX_POLL_ATTEMPTS; attempt++) {
-        const waited = await sleep(POLL_INTERVAL_MS, signal)
-        if (!waited) return
-
-        const statusResponse = await fetch('/api/refresh/status', {
-          cache: 'no-store',
-          signal,
-        })
-        if (!statusResponse.ok) continue
-
-        const statusPayload = (await statusResponse.json().catch(() => null)) as RefreshStatusResponse | null
-        const run = statusPayload?.run ?? null
-        if (!run) continue
-
-        // Wait until GitHub registers the newly dispatched run instead of reading the old completed run.
-        if (trackedRunId === null) {
-          if (previousRunId !== null && run.id === previousRunId) {
-            if (Date.now() - startedAt < NEW_RUN_WAIT_MS) continue
-          } else {
-            trackedRunId = run.id
-          }
-        }
-
-        if (run.html_url) setRunUrl(run.html_url)
-
-        if (run.status === 'in_progress') {
-          setPhase('building')
-          setDetailMessage('Collecting commits across OneVisa repositories and deploying…')
-          continue
-        }
-
-        if (run.status !== 'completed') {
-          setPhase('queued')
-          setDetailMessage('Refresh workflow is queued in GitHub Actions…')
-          continue
-        }
-
-        if (run.conclusion === 'success') {
-          setPhase('reloading')
-          setDetailMessage('Deployment complete. Loading fresh metrics…')
-          const result = await reloadUntilFresh(previousGeneratedAt, signal)
-          if (signal.aborted) return
-          setPhase(result === 'updated' ? 'updated' : 'up_to_date')
-          setDetailMessage(
-            result === 'updated'
-              ? 'Dashboard refreshed with newly deployed metrics.'
-              : 'Workflow finished and data was reloaded.',
-          )
-          scheduleIdleReset()
-          return
-        }
-
-        setPhase('error')
-        setDetailMessage(`Refresh workflow ended with status: ${run.conclusion ?? 'failed'}.`)
-        return
-      }
-
-      setPhase('error')
-      setDetailMessage('Timed out waiting for the refresh workflow to finish.')
+      await pollWorkflowRun(trackedRunId, previousRunId, previousGeneratedAt, signal)
     } catch (err) {
       if ((err as Error).name === 'AbortError') return
       setPhase('error')
       setDetailMessage((err as Error).message || 'Could not refresh engineering data.')
     }
-  }, [clearResetTimer, currentGeneratedAt, phase, reload, reloadUntilFresh, scheduleIdleReset])
+  }, [clearResetTimer, currentGeneratedAt, phase, pollWorkflowRun, reload, scheduleIdleReset])
 
   return {
     phase,

@@ -505,3 +505,225 @@ test('POST /api/ai-summary skips LLM call when no commits match range', async ()
   assert.equal(payload.stats.total_points, 0)
   assert.deepEqual(payload.topics, [])
 })
+
+function mockR2Bucket(initialEntries = {}) {
+  const store = new Map()
+  let version = 1
+  for (const [key, value] of Object.entries(initialEntries)) {
+    const text = typeof value === 'string' ? value : JSON.stringify(value)
+    store.set(key, {
+      text,
+      httpEtag: `"r2-etag-${version++}"`,
+      httpMetadata: { contentType: 'application/json; charset=utf-8' },
+    })
+  }
+  const calls = { get: 0, head: 0, put: 0 }
+  return {
+    store,
+    calls,
+    async head(key) {
+      calls.head += 1
+      const entry = store.get(key)
+      if (!entry) return null
+      return {
+        key,
+        size: Buffer.byteLength(entry.text),
+        httpEtag: entry.httpEtag,
+        httpMetadata: entry.httpMetadata,
+      }
+    },
+    async get(key) {
+      calls.get += 1
+      const entry = store.get(key)
+      if (!entry) return null
+      return {
+        key,
+        size: Buffer.byteLength(entry.text),
+        httpEtag: entry.httpEtag,
+        httpMetadata: entry.httpMetadata,
+        body: entry.text,
+        async text() {
+          return entry.text
+        },
+        async json() {
+          return JSON.parse(entry.text)
+        },
+      }
+    },
+    async put(key, value, options = {}) {
+      calls.put += 1
+      const text = typeof value === 'string' ? value : String(value)
+      store.set(key, {
+        text,
+        httpEtag: `"r2-etag-${version++}"`,
+        httpMetadata: options.httpMetadata ?? { contentType: 'application/json; charset=utf-8' },
+        customMetadata: options.customMetadata ?? {},
+      })
+    },
+  }
+}
+
+test('Static metrics endpoints serve fresh R2 objects first with ETag/304 and fallback to ASSETS', async () => {
+  const bucket = mockR2Bucket({
+    'metrics-summary.json': { generated_at: '2026-12-04T05:00:00Z', repo_count: 19 },
+  })
+  const env = mockAssetsEnv({ METRICS_BUCKET: bucket })
+
+  const r2Res = await handleRequest(
+    new Request('https://engineering.onevisa.ai/metrics-summary.json'),
+    env,
+  )
+  assert.equal(r2Res.status, 200)
+  assert.equal(r2Res.headers.get('X-Data-Source'), 'r2')
+  assert.equal(r2Res.headers.get('Cache-Control'), 'no-cache')
+  assert.equal(r2Res.headers.get('X-Frame-Options'), 'DENY')
+  const etag = r2Res.headers.get('ETag')
+  assert.ok(etag)
+  assert.equal((await r2Res.json()).generated_at, '2026-12-04T05:00:00Z')
+
+  // Conditional GET returns 304 using HEAD without re-streaming body
+  const getsBefore = bucket.calls.get
+  const notModified = await handleRequest(
+    new Request('https://engineering.onevisa.ai/metrics-summary.json', {
+      headers: { 'If-None-Match': etag },
+    }),
+    env,
+  )
+  assert.equal(notModified.status, 304)
+  assert.equal(notModified.headers.get('ETag'), etag)
+  assert.equal(bucket.calls.get, getsBefore)
+
+  // Missing key in R2 falls back cleanly to static ASSETS
+  const fallbackRes = await handleRequest(
+    new Request('https://engineering.onevisa.ai/metrics.json'),
+    env,
+  )
+  assert.equal(fallbackRes.status, 200)
+  assert.equal(fallbackRes.headers.get('X-Data-Source'), null)
+  assert.equal(fallbackRes.headers.get('Cache-Control'), 'no-cache')
+})
+
+test('POST /api/ai-summary persists digests in R2, supports cacheOnly lookups, and updates on force', async () => {
+  const freshSummaryMeta = { ...SAMPLE_SUMMARY_META, generated_at: '2026-12-04T05:00:00Z' }
+  const bucket = mockR2Bucket({
+    'metrics-summary.json': freshSummaryMeta,
+    'commit-log.json': SAMPLE_COMMIT_LOG,
+  })
+  const env = mockSummaryAssetsEnv({
+    OPENAI_API_KEY: 'sk-test',
+    METRICS_BUCKET: bucket,
+  })
+
+  // cacheOnly miss returns ok:true, hit:false without calling LLM
+  let llmCalls = 0
+  const fakeOpenAI = async () => {
+    llmCalls += 1
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                headline: `Digest run #${llmCalls}`,
+                topics: [
+                  {
+                    id: 'topic-1',
+                    title: 'Template Studio Change Inbox',
+                    summary: 'Added a change review inbox tab to CMS.',
+                    category: 'feature',
+                    contributors: [{ person: 'beto', role: 'Built inbox tab' }],
+                    details: [
+                      {
+                        label: 'Added CMS Change Review Inbox tab',
+                        person: 'beto',
+                        repos: ['ov-cms'],
+                        commit_ids: ['c1'],
+                      },
+                    ],
+                  },
+                ],
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    )
+  }
+
+  const missRes = await handleRequest(
+    new Request('https://engineering.onevisa.ai/api/ai-summary', {
+      method: 'POST',
+      headers: { Origin: 'https://engineering.onevisa.ai', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: '2026-12-01', to: '2026-12-01', people: ['beto'], cacheOnly: true }),
+    }),
+    env,
+    fakeOpenAI,
+  )
+  assert.equal(missRes.status, 200)
+  assert.deepEqual(await missRes.json(), { ok: true, hit: false, cached: false })
+  assert.equal(llmCalls, 0)
+
+  // First generation invokes LLM once and persists to R2
+  const genRes = await handleRequest(
+    new Request('https://engineering.onevisa.ai/api/ai-summary', {
+      method: 'POST',
+      headers: { Origin: 'https://engineering.onevisa.ai', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: '2026-12-01', to: '2026-12-01', people: ['beto'] }),
+    }),
+    env,
+    fakeOpenAI,
+  )
+  assert.equal(genRes.status, 200)
+  const genBody = await genRes.json()
+  assert.equal(genBody.headline, 'Digest run #1')
+  assert.equal(genBody.persisted, true)
+  assert.equal(llmCalls, 1)
+  assert.equal(bucket.calls.put, 1)
+
+  // Subsequent cacheOnly lookup (e.g. after browser refresh) restores from R2 with zero LLM calls
+  const hitRes = await handleRequest(
+    new Request('https://engineering.onevisa.ai/api/ai-summary', {
+      method: 'POST',
+      headers: { Origin: 'https://engineering.onevisa.ai', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: '2026-12-01', to: '2026-12-01', people: ['beto'], cacheOnly: true }),
+    }),
+    env,
+    fakeOpenAI,
+  )
+  assert.equal(hitRes.status, 200)
+  const hitBody = await hitRes.json()
+  assert.equal(hitBody.ok, true)
+  assert.equal(hitBody.hit, true)
+  assert.equal(hitBody.cached, true)
+  assert.equal(hitBody.persisted, true)
+  assert.equal(hitBody.headline, 'Digest run #1')
+  assert.equal(llmCalls, 1)
+
+  // Regenerating with force:true overwrites the R2 entry
+  const regenRes = await handleRequest(
+    new Request('https://engineering.onevisa.ai/api/ai-summary', {
+      method: 'POST',
+      headers: { Origin: 'https://engineering.onevisa.ai', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: '2026-12-01', to: '2026-12-01', people: ['beto'], force: true }),
+    }),
+    env,
+    fakeOpenAI,
+  )
+  assert.equal(regenRes.status, 200)
+  assert.equal((await regenRes.json()).headline, 'Digest run #2')
+  assert.equal(llmCalls, 2)
+
+  // Next cacheOnly read sees the regenerated digest
+  const hitAfterRegen = await handleRequest(
+    new Request('https://engineering.onevisa.ai/api/ai-summary', {
+      method: 'POST',
+      headers: { Origin: 'https://engineering.onevisa.ai', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: '2026-12-01', to: '2026-12-01', people: ['beto'], cacheOnly: true }),
+    }),
+    env,
+    fakeOpenAI,
+  )
+  assert.equal((await hitAfterRegen.json()).headline, 'Digest run #2')
+  assert.equal(llmCalls, 2)
+})

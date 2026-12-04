@@ -12,15 +12,23 @@
 #
 # Check the active identity with `npx wrangler whoami`.
 #
-#   bash scripts/deploy-cloudflare.sh            deploy to engineering.onevisa.ai
-#   bash scripts/deploy-cloudflare.sh --dry-run  build and validate, do not deploy
+#   bash scripts/deploy-cloudflare.sh                 deploy Worker/UI only (keeps R2 data intact)
+#   bash scripts/deploy-cloudflare.sh --publish-data  also upload local site/*.json to R2
+#   bash scripts/deploy-cloudflare.sh --dry-run       build and validate, do not deploy
 set -euo pipefail
 
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$project_root"
 
 dry_run=0
-[ "${1:-}" = "--dry-run" ] && dry_run=1
+publish_data=0
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) dry_run=1 ;;
+    --publish-data) publish_data=1 ;;
+    *) echo "Unknown argument: $arg" >&2; exit 2 ;;
+  esac
+done
 
 echo "==> Building the root-hosted package"
 bash scripts/build-sites.sh
@@ -48,8 +56,15 @@ if [ "$dry_run" -eq 1 ]; then
   exit 0
 fi
 
-echo "==> Deploying to Cloudflare"
+echo "==> Deploying Worker and frontend assets to Cloudflare"
 npx --yes wrangler@4 deploy
+
+if [ "$publish_data" -eq 1 ]; then
+  echo "==> Publishing local metrics snapshot to Cloudflare R2"
+  bash scripts/upload-metrics-r2.sh
+else
+  echo "==> Live metrics in Cloudflare R2 left untouched (pass --publish-data to overwrite R2 with local site/*.json)"
+fi
 
 echo "==> Restoring the GitHub Pages base build"
 npm --prefix dashboard run build >/dev/null

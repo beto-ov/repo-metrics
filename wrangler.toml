@@ -24,6 +24,13 @@ html_handling = "none"
 pattern = "engineering.onevisa.ai"
 custom_domain = true
 
+# Persistent storage for refreshed metrics snapshots (metrics.json,
+# metrics-summary.json, commit-log.json) and generated AI work digests so web
+# refreshes survive code deploys and browser reloads.
+[[r2_buckets]]
+binding = "METRICS_BUCKET"
+bucket_name = "engineering-pulse-data"
+
 # On-demand data refresh target (the GitHub token itself is stored as a
 # Cloudflare Worker secret via `npx wrangler secret put GITHUB_REFRESH_TOKEN`).
 # AI summaries use `OPENAI_API_KEY` (Worker secret) when configured and fall

@@ -77,21 +77,12 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: npm
-          cache-dependency-path: dashboard/package-lock.json
 
-      - name: Install and verify dashboard and worker
-        run: |
-          node --test tests/test_worker.mjs
-          npm --prefix dashboard ci
-          npm --prefix dashboard run test
-          npm --prefix dashboard run lint
+      - name: Validate generated metrics for R2
+        run: bash scripts/upload-metrics-r2.sh --dry-run
 
-      - name: Build and validate Cloudflare package
-        run: bash scripts/deploy-cloudflare.sh --dry-run
-
-      - name: Deploy to Cloudflare Workers
+      - name: Publish metrics to Cloudflare R2
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || '12f9ed5042ad1708f481b3e36c36c5cb' }}
-        run: npx --yes wrangler@4 deploy
+        run: bash scripts/upload-metrics-r2.sh

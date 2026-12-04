@@ -70,8 +70,10 @@ with static assets. `wrangler.toml` holds the configuration and `sites/worker.js
 stays the request handler.
 
 ```bash
-bash scripts/deploy-cloudflare.sh --dry-run   # build and validate only
-bash scripts/deploy-cloudflare.sh             # build, deploy, restore Pages base
+bash scripts/deploy-cloudflare.sh --dry-run       # build and validate only
+bash scripts/deploy-cloudflare.sh                 # deploy Worker/UI only (preserves R2 metrics)
+bash scripts/deploy-cloudflare.sh --publish-data  # deploy Worker/UI and publish local metrics to R2
+bash scripts/upload-metrics-r2.sh                 # publish local metrics to R2 without redeploying code
 ```
 
 Requirements:
@@ -79,8 +81,8 @@ Requirements:
 - Authenticate against the Cloudflare account that **owns the `onevisa.ai` zone**.
   Run `npx wrangler login`, or export `CLOUDFLARE_API_TOKEN` and
   `CLOUDFLARE_ACCOUNT_ID`. Confirm with `npx wrangler whoami`.
-- A token needs Workers Scripts:Edit on the account, plus Workers Routes:Edit and
-  DNS:Edit on the `onevisa.ai` zone.
+- A token needs Workers Scripts:Edit and Workers R2 Storage:Edit on the account,
+  plus Workers Routes:Edit and DNS:Edit on the `onevisa.ai` zone.
 - When the logged-in account cannot see the zone, the deploy uploads the Worker
   but reports `Can't infer zone from route [code: 10082]` and leaves the public
   DNS record untouched.
@@ -131,21 +133,21 @@ This keeps `site/index.html` compatible with the manual GitHub Pages workflow.
 
 ## On-demand refresh button in the footer
 
-The dashboard footer displays the last-updated timestamp alongside a compact refresh button that calls `POST /api/refresh` on `sites/worker.js` and polls `GET /api/refresh/status` until `.github/workflows/refresh-cloudflare.yml` finishes rebuilding and deploying to Cloudflare Workers, then reloads the fresh JSON in place.
+The dashboard footer displays the last-updated timestamp alongside a compact refresh button that calls `POST /api/refresh` on `sites/worker.js` and polls `GET /api/refresh/status` until `.github/workflows/refresh-cloudflare.yml` regenerates metrics and uploads `metrics.json`, `commit-log.json`, and `metrics-summary.json` to the `engineering-pulse-data` Cloudflare R2 bucket, then reloads the fresh JSON in place. Because `sites/worker.js` serves metrics from R2 first (falling back to static assets only when R2 is empty), web refreshes persist across browser reloads and subsequent code deployments.
 
 Required one-time secrets for the live refresh button:
 
 1. **Cloudflare Worker secret** (`npx --yes wrangler@4 secret put GITHUB_REFRESH_TOKEN`): a fine-grained GitHub PAT with `Actions: Read and write` on `beto-ov/repo-metrics`.
 2. **GitHub repository secrets** on `beto-ov/repo-metrics`:
    - `GH_PAT`: read access to the configured `onevisa-ai` repositories.
-   - `CLOUDFLARE_API_TOKEN`: Cloudflare token with Workers Scripts:Edit (account) plus Workers Routes:Edit and DNS:Edit on the `onevisa.ai` zone.
+   - `CLOUDFLARE_API_TOKEN`: Cloudflare token with Workers R2 Storage:Edit (plus Workers Scripts:Edit, Workers Routes:Edit, and DNS:Edit if also deploying code).
    - `CLOUDFLARE_ACCOUNT_ID` (optional; defaults to `12f9ed5042ad1708f481b3e36c36c5cb`).
 
-Note: GitHub Actions can only clone repositories with GitHub remotes (the 19 `onevisa-ai` repositories). Local-only repositories (`immi-scrapper` and `ov-agents`) require a local manual run via `python3 scripts/metrics.py` + `bash scripts/deploy-cloudflare.sh`.
+Note: GitHub Actions can only clone repositories with GitHub remotes (the 19 `onevisa-ai` repositories). Local-only repositories (`immi-scrapper` and `ov-agents`) require a local manual run via `python3 scripts/metrics.py` + `bash scripts/upload-metrics-r2.sh`.
 
 ## On-demand AI Work Digest (`/api/ai-summary`)
 
-The FilterBar and Period Detail popup include an on-demand **AI summary** dialog that calls `POST /api/ai-summary` on `sites/worker.js` to synthesize high-level engineering topics (grouped by member or by topic, with one-level-down drilldown to deliverables and Git commits).
+The FilterBar and Period Detail popup include an on-demand **AI summary** dialog that calls `POST /api/ai-summary` on `sites/worker.js` to synthesize high-level engineering topics (grouped by member or by topic, with one-level-down drilldown to deliverables and Git commits). Generated digests are persisted in the `engineering-pulse-data` R2 bucket (under `ai-summaries/v2/`, keyed by `generated_at` and filter scope) and mirrored in browser `localStorage`, so summaries survive page reloads and are shared across sessions until the underlying metrics refresh or **Regenerate** is clicked.
 
 Provider configuration on the Cloudflare Worker:
 

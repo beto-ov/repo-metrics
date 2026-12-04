@@ -5,6 +5,7 @@ const SECURITY_HEADERS = {
 }
 
 const METRICS_JSON_PATHS = new Set(['/metrics.json', '/metrics-summary.json', '/commit-log.json'])
+const SUMMARY_R2_PREFIX = 'ai-summaries/v2/'
 const ACTIVE_RUN_STATUSES = new Set(['queued', 'in_progress', 'waiting', 'pending', 'requested'])
 const DEFAULT_REPO = 'beto-ov/repo-metrics'
 const DEFAULT_WORKFLOW = 'refresh-cloudflare.yml'
@@ -701,7 +702,112 @@ async function generateWithFallback(config, env, messages, fetchImpl = fetch) {
   throw new Error('No AI provider is configured.')
 }
 
+function hasR2Bucket(env) {
+  return Boolean(env?.METRICS_BUCKET && typeof env.METRICS_BUCKET.get === 'function')
+}
+
+async function readR2Json(object) {
+  if (!object) return null
+  if (typeof object.json === 'function') return object.json()
+  if (typeof object.text === 'function') return JSON.parse(await object.text())
+  return new Response(object.body).json()
+}
+
+function normalizeEtag(value) {
+  return String(value ?? '').trim().replace(/^W\//i, '')
+}
+
+function etagMatches(ifNoneMatchHeader, currentEtag) {
+  if (!ifNoneMatchHeader || !currentEtag) return false
+  const target = normalizeEtag(currentEtag)
+  for (const rawPart of String(ifNoneMatchHeader).split(',')) {
+    const token = rawPart.trim()
+    if (token === '*') return true
+    if (normalizeEtag(token) === target) return true
+  }
+  return false
+}
+
+async function serveMetricsFromR2(request, pathname, env) {
+  if (!hasR2Bucket(env)) return null
+  if (request.method !== 'GET' && request.method !== 'HEAD') return null
+  const key = pathname.slice(1)
+  const ifNoneMatch = request.headers.get('If-None-Match')
+
+  try {
+    if (request.method === 'HEAD' || (ifNoneMatch && typeof env.METRICS_BUCKET.head === 'function')) {
+      const headObj = typeof env.METRICS_BUCKET.head === 'function'
+        ? await env.METRICS_BUCKET.head(key)
+        : await env.METRICS_BUCKET.get(key)
+      if (!headObj) return null
+      const headers = new Headers({
+        'Content-Type': headObj.httpMetadata?.contentType || 'application/json; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        'X-Data-Source': 'r2',
+        ...SECURITY_HEADERS,
+      })
+      if (headObj.httpEtag) headers.set('ETag', headObj.httpEtag)
+      if (typeof headObj.size === 'number') headers.set('Content-Length', String(headObj.size))
+      if (headObj.httpEtag && etagMatches(ifNoneMatch, headObj.httpEtag)) {
+        headers.delete('Content-Length')
+        return new Response(null, { status: 304, headers })
+      }
+      if (request.method === 'HEAD') {
+        return new Response(null, { status: 200, headers })
+      }
+    }
+
+    const obj = await env.METRICS_BUCKET.get(key)
+    if (!obj) return null
+    const headers = new Headers({
+      'Content-Type': obj.httpMetadata?.contentType || 'application/json; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      'X-Data-Source': 'r2',
+      ...SECURITY_HEADERS,
+    })
+    if (obj.httpEtag) headers.set('ETag', obj.httpEtag)
+    if (typeof obj.size === 'number') headers.set('Content-Length', String(obj.size))
+    if (obj.httpEtag && etagMatches(ifNoneMatch, obj.httpEtag)) {
+      if (obj.body && typeof obj.body.cancel === 'function') {
+        try {
+          await obj.body.cancel()
+        } catch {
+          // ignore stream cancel errors
+        }
+      }
+      headers.delete('Content-Length')
+      return new Response(null, { status: 304, headers })
+    }
+    return new Response(obj.body, { status: 200, headers })
+  } catch {
+    return null
+  }
+}
+
 async function loadStaticAssetsForSummary(request, env) {
+  if (hasR2Bucket(env)) {
+    try {
+      const [summaryObj, commitsObj] = await Promise.all([
+        env.METRICS_BUCKET.get('metrics-summary.json'),
+        env.METRICS_BUCKET.get('commit-log.json'),
+      ])
+      if (summaryObj && commitsObj) {
+        const [summaryMeta, commitLog] = await Promise.all([
+          readR2Json(summaryObj),
+          readR2Json(commitsObj),
+        ])
+        return { summaryMeta, commitLog: Array.isArray(commitLog) ? commitLog : [] }
+      }
+      const fullObj = await env.METRICS_BUCKET.get('metrics.json')
+      if (fullObj) {
+        const full = await readR2Json(fullObj)
+        return { summaryMeta: full, commitLog: Array.isArray(full?.commit_log) ? full.commit_log : [] }
+      }
+    } catch {
+      // Fall back to static ASSETS bundle when R2 is temporarily unavailable.
+    }
+  }
+
   const [summaryResp, commitsResp] = await Promise.all([
     env.ASSETS.fetch(new Request(new URL('/metrics-summary.json', request.url))),
     env.ASSETS.fetch(new Request(new URL('/commit-log.json', request.url))),
@@ -730,6 +836,40 @@ function buildSummaryCacheKey(url, generatedAt, { from, to, people, repos, inclu
   cacheUrl.searchParams.set('repos', [...repos].sort().join(','))
   cacheUrl.searchParams.set('bots', includeAutomation ? '1' : '0')
   return new Request(cacheUrl.toString(), { method: 'GET' })
+}
+
+async function buildSummaryR2Key(generatedAt, { from, to, people, repos, includeAutomation }) {
+  const canonical = [
+    'v2',
+    String(generatedAt || ''),
+    from,
+    to,
+    [...people].sort().join(','),
+    [...repos].sort().join(','),
+    includeAutomation ? '1' : '0',
+  ].join('|')
+  const bytes = new TextEncoder().encode(canonical)
+  const digest = await crypto.subtle.digest('SHA-256', bytes)
+  const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('')
+  return `${SUMMARY_R2_PREFIX}${hex}.json`
+}
+
+async function writeEdgeSummaryCache(cache, cacheKey, payload) {
+  if (!cache || !cacheKey) return
+  try {
+    await cache.put(
+      cacheKey,
+      new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': `public, max-age=${SUMMARY_CACHE_TTL_SECONDS}`,
+        },
+      }),
+    )
+  } catch {
+    // ignore cache write failures
+  }
 }
 
 function getDefaultCache() {
@@ -762,20 +902,21 @@ async function handleAISummary(request, url, env, fetchImpl = fetch) {
     return jsonResponse({ ok: false, error: 'Cross-origin AI summary requests are not allowed.' }, 403)
   }
 
-  const config = getSummaryConfig(env)
-  if (!config.configured) {
-    return jsonResponse({
-      ok: false,
-      configured: false,
-      error: 'AI summaries are not configured on this worker. Set OPENAI_API_KEY via wrangler secret or bind Cloudflare Workers AI.',
-    }, 503)
-  }
-
   let body
   try {
     body = await request.json()
   } catch {
     return jsonResponse({ ok: false, error: 'Invalid JSON request body.' }, 400)
+  }
+
+  const cacheOnly = Boolean(body?.cacheOnly)
+  const config = getSummaryConfig(env)
+  if (!cacheOnly && !config.configured) {
+    return jsonResponse({
+      ok: false,
+      configured: false,
+      error: 'AI summaries are not configured on this worker. Set OPENAI_API_KEY via wrangler secret or bind Cloudflare Workers AI.',
+    }, 503)
   }
 
   const from = String(body?.from ?? '').trim()
@@ -805,21 +946,46 @@ async function handleAISummary(request, url, env, fetchImpl = fetch) {
     return jsonResponse({ ok: false, error: err instanceof Error ? err.message : 'Failed to load commit history.' }, 502)
   }
 
+  const scopeForCache = { from, to, people, repos, includeAutomation }
   const cache = getDefaultCache()
   const cacheKey = cache
-    ? buildSummaryCacheKey(url, assets.summaryMeta?.generated_at, { from, to, people, repos, includeAutomation })
+    ? buildSummaryCacheKey(url, assets.summaryMeta?.generated_at, scopeForCache)
+    : null
+  const r2SummaryKey = hasR2Bucket(env)
+    ? await buildSummaryR2Key(assets.summaryMeta?.generated_at, scopeForCache)
     : null
 
-  if (cache && cacheKey && !force) {
-    try {
-      const cached = await cache.match(cacheKey)
-      if (cached) {
-        const cachedPayload = await cached.json()
-        return jsonResponse({ ...cachedPayload, cached: true }, 200)
+  if (!force) {
+    if (cache && cacheKey) {
+      try {
+        const cached = await cache.match(cacheKey)
+        if (cached) {
+          const cachedPayload = await cached.json()
+          return jsonResponse({ ...cachedPayload, hit: true, cached: true }, 200)
+        }
+      } catch {
+        // ignore cache read failures
       }
-    } catch {
-      // ignore cache read failures
     }
+
+    if (r2SummaryKey) {
+      try {
+        const r2Obj = await env.METRICS_BUCKET.get(r2SummaryKey)
+        if (r2Obj) {
+          const persistedPayload = await readR2Json(r2Obj)
+          if (persistedPayload && persistedPayload.ok) {
+            await writeEdgeSummaryCache(cache, cacheKey, persistedPayload)
+            return jsonResponse({ ...persistedPayload, hit: true, cached: true, persisted: true }, 200)
+          }
+        }
+      } catch {
+        // ignore R2 read failures and proceed
+      }
+    }
+  }
+
+  if (cacheOnly) {
+    return jsonResponse({ ok: true, hit: false, cached: false }, 200)
   }
 
   const prepared = prepareCommitsForSummary(assets.commitLog, assets.summaryMeta, {
@@ -881,21 +1047,23 @@ async function handleAISummary(request, url, env, fetchImpl = fetch) {
       topics: normalized.topics,
     }
 
-    if (cache && cacheKey && normalized.topics.length > 0) {
-      try {
-        await cache.put(
-          cacheKey,
-          new Response(JSON.stringify(responsePayload), {
-            status: 200,
-            headers: {
-              'Content-Type': 'application/json; charset=utf-8',
-              'Cache-Control': `public, max-age=${SUMMARY_CACHE_TTL_SECONDS}`,
+    if (normalized.topics.length > 0) {
+      if (r2SummaryKey && typeof env.METRICS_BUCKET.put === 'function') {
+        try {
+          await env.METRICS_BUCKET.put(r2SummaryKey, JSON.stringify(responsePayload), {
+            httpMetadata: { contentType: 'application/json; charset=utf-8' },
+            customMetadata: {
+              generated_at: String(assets.summaryMeta?.generated_at || ''),
+              from,
+              to,
             },
-          }),
-        )
-      } catch {
-        // ignore cache write failures
+          })
+          responsePayload.persisted = true
+        } catch {
+          // ignore R2 write failures
+        }
       }
+      await writeEdgeSummaryCache(cache, cacheKey, responsePayload)
     }
 
     return jsonResponse(responsePayload, 200)
@@ -1027,6 +1195,11 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
   }
 
   const pathname = url.pathname === '/' ? '/index.html' : url.pathname
+  if (METRICS_JSON_PATHS.has(pathname)) {
+    const r2Response = await serveMetricsFromR2(request, pathname, env)
+    if (r2Response) return r2Response
+  }
+
   const assetUrl = new URL(pathname, request.url)
   let response = await env.ASSETS.fetch(new Request(assetUrl, request))
 

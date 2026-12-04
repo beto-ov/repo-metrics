@@ -257,21 +257,6 @@ export function AISummaryModal({ data, initialScope, onClose }: Props) {
 
   const { result, loading, error, unconfigured, generate, restoreCached, cancel } = useAISummary(data.generated_at)
 
-  // Restore any already-generated summary for this exact initial scope from
-  // the in-memory session cache (zero network calls).
-  const initialRestoredRef = useRef(false)
-  useEffect(() => {
-    if (initialRestoredRef.current) return
-    initialRestoredRef.current = true
-    restoreCached({
-      from: initialScope.from,
-      to: initialScope.to,
-      people: initialScope.people,
-      repos: initialScope.repos,
-      includeAutomation: initialScope.people.some(id => automationIds.has(id)),
-    })
-  }, [automationIds, initialScope, restoreCached])
-
   useEffect(() => {
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const previousOverflow = document.body.style.overflow
@@ -331,6 +316,14 @@ export function AISummaryModal({ data, initialScope, onClose }: Props) {
   const currentScopeKey = buildScopeCacheKey(currentScope, data.generated_at)
   const resultScopeKey = result ? buildScopeCacheKey(result.scope, data.generated_at) : null
   const isScopeStale = Boolean(result && resultScopeKey !== currentScopeKey)
+
+  // Automatically restore any persisted summary (localStorage or server R2 cache)
+  // whenever the modal opens or the active scope changes, without spending tokens.
+  useEffect(() => {
+    if (loading) return
+    if (resultScopeKey === currentScopeKey) return
+    restoreCached(currentScope)
+  }, [currentScope, currentScopeKey, loading, restoreCached, resultScopeKey])
 
   const memberGroups = useMemo(
     () => (result ? groupTopicsByMember(result, data) : []),

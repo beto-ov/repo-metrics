@@ -13,12 +13,71 @@ export interface UseAISummaryResult {
   reset: () => void
 }
 
-// Keep generated summaries in memory for the current browser session so closing
-// and reopening the popup for the same timeframe doesn't re-spend tokens.
+const STORAGE_KEY = 'ov_engineering_ai_summaries_v1'
+const MAX_STORED_SUMMARIES = 12
+
+// Keep generated summaries in memory AND mirror to localStorage so closing the
+// modal or refreshing the page restores persisted digests immediately.
 const sessionSummaryCache = new Map<string, AISummaryResponse>()
+let storageHydrated = false
+
+function readStoredEntries(): [string, AISummaryResponse][] {
+  if (typeof window === 'undefined' || !window.localStorage) return []
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter(
+      (entry): entry is [string, AISummaryResponse] =>
+        Array.isArray(entry)
+        && entry.length === 2
+        && typeof entry[0] === 'string'
+        && Boolean(entry[1] && typeof entry[1] === 'object' && entry[1].ok),
+    )
+  } catch {
+    return []
+  }
+}
+
+function hydrateSessionCache(): void {
+  if (storageHydrated) return
+  storageHydrated = true
+  for (const [key, value] of readStoredEntries()) {
+    if (!sessionSummaryCache.has(key)) {
+      sessionSummaryCache.set(key, value)
+    }
+  }
+}
+
+function persistSummaryLocally(key: string, payload: AISummaryResponse): void {
+  hydrateSessionCache()
+  // Re-insert so the key moves to the newest position for LRU eviction.
+  sessionSummaryCache.delete(key)
+  sessionSummaryCache.set(key, payload)
+
+  if (typeof window === 'undefined' || !window.localStorage) return
+  const entries = [...sessionSummaryCache.entries()].slice(-MAX_STORED_SUMMARIES)
+  for (let start = 0; start < entries.length; start++) {
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(entries.slice(start)))
+      return
+    } catch {
+      // Retry with fewer entries if localStorage quota is tight.
+    }
+  }
+}
 
 export function clearAISummarySessionCache(): void {
   sessionSummaryCache.clear()
+  storageHydrated = false
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.removeItem(STORAGE_KEY)
+    } catch {
+      // ignore storage errors
+    }
+  }
 }
 
 export function useAISummary(dataGeneratedAt: string): UseAISummaryResult {
@@ -27,23 +86,65 @@ export function useAISummary(dataGeneratedAt: string): UseAISummaryResult {
   const [error, setError] = useState<string | null>(null)
   const [unconfigured, setUnconfigured] = useState(false)
   const controllerRef = useRef<AbortController | null>(null)
+  const restoreControllerRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
     return () => {
       controllerRef.current?.abort()
+      restoreControllerRef.current?.abort()
     }
   }, [])
 
   const restoreCached = useCallback(
     (scope: AISummaryScope): AISummaryResponse | null => {
+      hydrateSessionCache()
       const key = buildScopeCacheKey(scope, dataGeneratedAt)
       const cached = sessionSummaryCache.get(key) ?? null
       if (cached) {
+        restoreControllerRef.current?.abort()
+        restoreControllerRef.current = null
         setResult(cached)
         setError(null)
         setUnconfigured(false)
+        return cached
       }
-      return cached
+
+      // Check persistent server cache (Cloudflare R2) without spending LLM tokens.
+      restoreControllerRef.current?.abort()
+      const controller = new AbortController()
+      restoreControllerRef.current = controller
+
+      void fetch('/api/ai-summary', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          from: scope.from,
+          to: scope.to,
+          people: scope.people,
+          repos: scope.repos,
+          includeAutomation: scope.includeAutomation,
+          cacheOnly: true,
+        }),
+        signal: controller.signal,
+      })
+        .then(async response => {
+          if (!response.ok || controller.signal.aborted) return
+          const payload = (await response.json().catch(() => null)) as
+            | (AISummaryResponse & { hit?: boolean })
+            | { ok?: boolean; hit?: boolean }
+            | null
+          if (controller.signal.aborted || !payload || !payload.ok || payload.hit === false) return
+          if (!('topics' in payload) || !Array.isArray(payload.topics)) return
+          persistSummaryLocally(key, payload)
+          setResult(payload)
+          setError(null)
+          setUnconfigured(false)
+        })
+        .catch(() => {
+          // Best-effort cache restore; ignore abort/network errors silently.
+        })
+
+      return null
     },
     [dataGeneratedAt],
   )
@@ -57,6 +158,8 @@ export function useAISummary(dataGeneratedAt: string): UseAISummaryResult {
   const reset = useCallback(() => {
     controllerRef.current?.abort()
     controllerRef.current = null
+    restoreControllerRef.current?.abort()
+    restoreControllerRef.current = null
     setLoading(false)
     setError(null)
     setUnconfigured(false)
@@ -65,6 +168,7 @@ export function useAISummary(dataGeneratedAt: string): UseAISummaryResult {
 
   const generate = useCallback(
     async (scope: AISummaryScope, options?: { force?: boolean }) => {
+      hydrateSessionCache()
       const force = Boolean(options?.force)
       const cacheKey = buildScopeCacheKey(scope, dataGeneratedAt)
 
@@ -78,6 +182,8 @@ export function useAISummary(dataGeneratedAt: string): UseAISummaryResult {
         }
       }
 
+      restoreControllerRef.current?.abort()
+      restoreControllerRef.current = null
       controllerRef.current?.abort()
       const controller = new AbortController()
       controllerRef.current = controller
@@ -129,7 +235,7 @@ export function useAISummary(dataGeneratedAt: string): UseAISummaryResult {
           return
         }
 
-        sessionSummaryCache.set(cacheKey, payload)
+        persistSummaryLocally(cacheKey, payload)
         setResult(payload)
         setLoading(false)
       } catch (err) {
