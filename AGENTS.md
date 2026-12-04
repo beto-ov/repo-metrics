@@ -1,5 +1,9 @@
 # Engineering Pulse project instructions
 
+## Confidentiality & announcements
+
+This project (`engineering.onevisa.ai` / OneVisa Engineering Pulse) is a private internal tool for the founders only. **Never announce changes** or draft/post Slack changelog updates for it in `#changelog-ov-platform`, `#changelog-ov-suite`, or any team channel.
+
 ## Update policy
 
 The dashboard is updated manually. Do not add a scheduled GitHub Actions trigger, an automatic deployment trigger, or a recurring job unless the user explicitly changes this policy.
